@@ -18,6 +18,15 @@ track2 doctor
 
 ## Chạy ví dụ và chấm
 
+Từ gốc repository, vào thư mục kit và kích hoạt môi trường trước mỗi phiên làm việc:
+
+```bash
+cd vnptai-track2-kit-public-100/kit
+source .venv/bin/activate
+```
+
+Chạy lời giải mẫu để kiểm tra hệ thống, sau đó so sánh agent có sẵn và agent của đội:
+
 ```bash
 track2 run -p tasks/examples/d1.tra-cuu-doanh-so.s0001 -a oracle
 track2 run -p tasks/examples/d1.tra-cuu-doanh-so.s0001 -a terminus-2
@@ -29,3 +38,19 @@ Oracle dùng lời giải mẫu, kỳ vọng điểm 1.0 và giúp kiểm tra m�
 Baseline gọi model mặc định qua gateway, thực thi shell và xem ảnh trong container, ghi `trajectory.json` và thống kê token. Giới hạn hiện tại là 60 bước hoặc 540 giây. Đây là điểm khởi đầu chưa benchmark; chạy các ví dụ có bộ chấm để đo thực tế. Task GUI và các bài nhiều bước cần được đánh giá và cải thiện thêm. Các bài test mock chỉ xác minh vòng lặp, không thay thế điểm BTC.
 
 Kiểm tra nhanh không cần Docker: `python -m unittest discover -s team_agent/tests`.
+
+## Batch chính thức và đóng gói
+
+Sau khi kiểm tra harness trên các ví dụ, khôi phục đầy đủ `tasks/public/` từ kit gốc và chạy từ thư mục kit:
+
+```bash
+track2 batch run --batch-id b0001 --agent-import-path team_agent.agent:TeamAgent -n 2
+# Nếu batch bị gián đoạn, tiếp tục cùng batch:
+track2 batch resume b0001
+# Đóng gói kết quả batch để nộp:
+track2 submit pack b0001
+```
+
+Mỗi batch dùng một mã mới và chạy một lượt cho mỗi task public. Không ghép các batch hoặc sửa task, `track2.json`, kết quả hay trajectory sau khi chạy. `resume` chỉ chạy lại các lượt đủ điều kiện theo quy định của BTC.
+
+`submit pack` đóng gói **kết quả của batch đã chạy**, tạo `batch_b0001.zip` trong thư mục kit để nộp qua cổng BTC; đây không phải lệnh đóng gói mã nguồn harness thành một package Python. Công cụ kiểm tra key bị lộ trong job, lượt trùng và giới hạn 200 MB. Xem README gốc trong kit để biết đầy đủ điều kiện và quy tắc nộp.
