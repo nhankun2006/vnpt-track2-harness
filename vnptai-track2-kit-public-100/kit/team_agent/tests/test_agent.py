@@ -146,6 +146,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(steps[1]['tool_calls'][0]['id'], 'verify-1')
             self.assertEqual(len(steps), 3)
 
+    async def test_inspect_html_dispatches_helper(self):
+        import base64
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout='{}', stderr='', return_code=0)))
+            result, image = await agent._tool('inspect_html', '{"path":"/tmp/page.html","section":"tables"}', env, 10)
+            env.upload_file.assert_awaited_once()
+            command = env.exec.await_args.args[0]
+            payload = json.loads(base64.urlsafe_b64decode(command.split()[-1]))
+            self.assertEqual(payload['operation'], 'inspect_html')
+            self.assertEqual(payload['args']['section'], 'tables')
+            self.assertIn('exit_code: 0', result)
+            self.assertIsNone(image)
+
     async def test_invalid_arguments_are_returned_to_model(self):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
