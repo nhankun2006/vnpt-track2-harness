@@ -10,7 +10,7 @@ from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
 import httpx
 import openai
-from team_agent.agent import TeamAgent, _trim_history
+from team_agent.agent import TeamAgent, _trim_history, COMPACT_TOOL_CHARS, COMPACT_ERROR_CHARS
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
@@ -79,8 +79,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         recent = [dict(message) for message in messages[4:]]
         _trim_history(messages)
         self.assertEqual(messages[2]["tool_calls"][0]["function"]["arguments"], '{"command": "echo 0"}')
-        self.assertEqual(messages[3]["content"], "exit_code: 0\n[Tool output compacted.]")
+        self.assertIn("middle omitted", messages[3]["content"])
+        self.assertTrue(messages[3]["content"].startswith("exit_code: 0\nstdout:"))
+        self.assertTrue(messages[3]["content"].endswith("\nstderr:\n"))
+        self.assertLessEqual(len(messages[3]["content"]), COMPACT_TOOL_CHARS)
         self.assertEqual(messages[4:], recent)
+
+    def test_history_keeps_short_results_and_diagnostics_from_failed_commands(self):
+        messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
+        results = [
+            "exit_code: 0\nstdout:\n/tmp/quy_uoc-1.png\nstderr:\n",
+            "exit_code: 1\nstdout:\n" + "x" * 12000 + "\nModuleNotFoundError: No module named 'requests'\nstderr:\n",
+        ] + ["exit_code: 0\nstdout:\n" + "x" * 25000 + "\nstderr:\n"] * 5
+        for i, result in enumerate(results):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": str(i), "function": {"name": "run_shell", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": str(i), "content": result},
+            ])
+        _trim_history(messages)
+        self.assertEqual(messages[3]["content"], results[0])
+        self.assertIn("ModuleNotFoundError: No module named 'requests'", messages[5]["content"])
+        self.assertIn("middle omitted", messages[5]["content"])
+        self.assertLessEqual(len(messages[5]["content"]), COMPACT_ERROR_CHARS)
+        before = [dict(message) for message in messages]
+        _trim_history(messages)
+        self.assertEqual(messages, before)
 
     def test_history_preserves_old_tool_errors(self):
         messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]

@@ -32,6 +32,8 @@ MAX_TOOL_CHARS = 16000
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 HISTORY_LIMIT_CHARS = 120000
 RECENT_TOOL_EXCHANGES = 5
+COMPACT_TOOL_CHARS = 4000
+COMPACT_ERROR_CHARS = 8000
 
 
 def _timestamp() -> str:
@@ -44,6 +46,21 @@ def _clip(text: str | None) -> str:
         return text
     half = MAX_TOOL_CHARS // 2
     return text[:half] + "\n... [output truncated] ...\n" + text[-half:]
+
+
+def _compact_shell_result(content: str) -> str:
+    """Keep short results intact and preserve both ends of longer results.
+
+    A failing command often puts its traceback in stdout (for example, when
+    stderr is redirected), so use a larger allowance for nonzero exit codes.
+    """
+    first_line = content.split("\n", 1)[0]
+    limit = COMPACT_TOOL_CHARS if first_line == "exit_code: 0" else COMPACT_ERROR_CHARS
+    if len(content) <= limit:
+        return content
+    marker = "\n... [Earlier tool output compacted; middle omitted] ...\n"
+    available = limit - len(marker)
+    return content[:available // 2] + marker + content[-(available - available // 2):]
 
 
 def _trim_history(messages: list[dict]) -> None:
@@ -73,7 +90,7 @@ def _trim_history(messages: list[dict]) -> None:
             content = message.get("content") or ""
             first_line = content.split("\n", 1)[0]
             if calls.get(message.get("tool_call_id")) == "run_shell" and first_line.startswith("exit_code: "):
-                message["content"] = first_line + "\n[Tool output compacted.]"
+                message["content"] = _compact_shell_result(content)
             elif content.startswith("Image loaded:"):
                 message["content"] = content
             else:
