@@ -13,6 +13,14 @@ import openai
 from team_agent.agent import TeamAgent, _trim_history, _RequestCoordinator, _retry_after_seconds, COMPACT_TOOL_CHARS, COMPACT_ERROR_CHARS
 
 
+def plan_response():
+    arguments = json.dumps({"steps": [{"step": "Complete and verify the task", "status": "pending"}]})
+    call = SimpleNamespace(id="plan-1", function=SimpleNamespace(name="update_plan", arguments=arguments))
+    message = SimpleNamespace(content=None, tool_calls=[call], model_dump=lambda **_: {
+        "role": "assistant", "tool_calls": [{"id": "plan-1", "type": "function", "function": {"name": "update_plan", "arguments": arguments}}]})
+    return SimpleNamespace(id="plan", choices=[SimpleNamespace(message=message, finish_reason="tool_calls")], usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2))
+
+
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -33,7 +41,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             last = SimpleNamespace(content="Done", tool_calls=None, model_dump=lambda **_: {"role": "assistant", "content": "Done"})
             def response(id, message, reason):
                 return SimpleNamespace(id=id, choices=[SimpleNamespace(message=message, finish_reason=reason)], usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2))
-            create = AsyncMock(side_effect=[response("r1", first, "tool_calls"), response("r2", last, "stop"), response("r3", last, "stop")])
+            create = AsyncMock(side_effect=[plan_response(), response("r1", first, "tool_calls"), response("r2", last, "stop"), response("r3", last, "stop")])
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             env = SimpleNamespace(exec=AsyncMock(return_value=ExecResult(stdout="hello\n", stderr="", return_code=0)))
             connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
@@ -42,19 +50,21 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(env)
                 await agent.run("test", env, context)
             env.exec.assert_awaited_once()
-            self.assertEqual(context.n_input_tokens, 9)
+            self.assertEqual(context.n_input_tokens, 12)
             steps = json.loads((Path(folder) / "trajectory.json").read_text())["steps"]
-            self.assertEqual([step["response_id"] for step in steps], ["r1", "r2", "r3"])
-            self.assertTrue(steps[1]["verification_requested"])
-            self.assertIn("hello", steps[0]["tool_calls"][0]["result"])
+            self.assertEqual([step["response_id"] for step in steps], ["plan", "r1", "r2", "r3"])
+            self.assertEqual(create.await_args_list[0].kwargs["tool_choice"]["function"]["name"], "update_plan")
+            self.assertEqual(create.await_args_list[1].kwargs["tool_choice"], "auto")
+            self.assertTrue(steps[2]["verification_requested"])
+            self.assertIn("hello", steps[1]["tool_calls"][0]["result"])
             for step in steps:
                 self.assertLessEqual(datetime.fromisoformat(step["started_at"]), datetime.fromisoformat(step["finished_at"]))
                 self.assertGreaterEqual(step["duration_ms"], 0)
                 self.assertEqual(step["usage"]["prompt_tokens"], 3)
-            tool = steps[0]["tool_calls"][0]
+            tool = steps[1]["tool_calls"][0]
             self.assertLessEqual(datetime.fromisoformat(tool["started_at"]), datetime.fromisoformat(tool["finished_at"]))
             self.assertGreaterEqual(tool["duration_ms"], 0)
-            self.assertTrue(any(message.get("tool_call_id") == "call-1" for message in create.await_args_list[1].kwargs["messages"]))
+            self.assertTrue(any(message.get("tool_call_id") == "call-1" for message in create.await_args_list[2].kwargs["messages"]))
 
     async def test_rate_limit_is_logged_and_propagated(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -81,16 +91,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             error = openai.RateLimitError("limited", response=http_response, body=None)
             msg = SimpleNamespace(content="Done", tool_calls=None, model_dump=lambda **_: {"role": "assistant", "content": "Done"})
             response = SimpleNamespace(id="ok", choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None)
-            create = AsyncMock(side_effect=[error, response, response])
+            create = AsyncMock(side_effect=[error, plan_response(), response, response])
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
             with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
                 await agent.setup(SimpleNamespace())
                 await agent.run("original task", SimpleNamespace(), AgentContext())
             steps = json.loads((Path(folder) / "trajectory.json").read_text())["steps"]
-            self.assertEqual(create.await_count, 3)
+            self.assertEqual(create.await_count, 4)
             self.assertEqual(steps[0]["rate_limits"][0]["retry_after"], "0")
-            self.assertEqual(steps[0]["response_id"], "ok")
+            self.assertEqual(steps[0]["response_id"], "plan")
             self.assertEqual(create.await_args_list[1].kwargs["messages"][1]["content"], "original task")
 
     async def test_shared_cooldown_and_deadline(self):
@@ -133,7 +143,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             verify = SimpleNamespace(content=None, tool_calls=[call], model_dump=lambda **_: {"role": "assistant", "tool_calls": [{"id": "verify-1", "type": "function", "function": {"name": "run_shell", "arguments": call.function.arguments}}]})
             def response(id, msg, reason):
                 return SimpleNamespace(id=id, choices=[SimpleNamespace(message=msg, finish_reason=reason)], usage=None)
-            create = AsyncMock(side_effect=[response('r1', final, 'stop'), response('r2', verify, 'tool_calls'), response('r3', final, 'stop')])
+            create = AsyncMock(side_effect=[plan_response(), response('r1', final, 'stop'), response('r2', verify, 'tool_calls'), response('r3', final, 'stop')])
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             environment = SimpleNamespace(exec=AsyncMock(return_value=ExecResult(stdout='', stderr='', return_code=0)))
             connection = SimpleNamespace(api_key='secret', model_id='model', resolved_base_url='https://example.com')
@@ -142,9 +152,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run('test', environment, AgentContext())
             environment.exec.assert_awaited_once()
             steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
-            self.assertTrue(steps[0]['verification_requested'])
-            self.assertEqual(steps[1]['tool_calls'][0]['id'], 'verify-1')
-            self.assertEqual(len(steps), 3)
+            self.assertTrue(steps[1]['verification_requested'])
+            self.assertEqual(steps[2]['tool_calls'][0]['id'], 'verify-1')
+            self.assertEqual(len(steps), 4)
 
     async def test_inspect_html_dispatches_helper(self):
         import base64
@@ -159,6 +169,39 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload['args']['section'], 'tables')
             self.assertIn('exit_code: 0', result)
             self.assertIsNone(image)
+
+    async def test_plan_validation_and_updates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            pending = {"steps": [{"step": "Read source", "status": "pending"}, {"step": "Verify output", "status": "pending"}]}
+            result, _ = await agent._tool("update_plan", json.dumps(pending), SimpleNamespace(), 10)
+            self.assertEqual(json.loads(result), pending)
+            pending['steps'][0]['status'] = 'completed'
+            result, _ = await agent._tool("update_plan", json.dumps(pending), SimpleNamespace(), 10)
+            self.assertEqual(json.loads(result)['steps'][0]['status'], 'completed')
+            result, _ = await agent._tool("update_plan", '{"steps": []}', SimpleNamespace(), 10)
+            self.assertIn('Invalid tool arguments', result)
+
+    async def test_execution_waits_for_initial_plan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            command = '{"command":"echo hello"}'
+            call = SimpleNamespace(id='bad', function=SimpleNamespace(name='run_shell', arguments=command))
+            message = SimpleNamespace(content=None, tool_calls=[call], model_dump=lambda **_: {'role': 'assistant', 'tool_calls': [{'id': 'bad', 'type': 'function', 'function': {'name': 'run_shell', 'arguments': command}}]})
+            unplanned = SimpleNamespace(id='unplanned', choices=[SimpleNamespace(message=message, finish_reason='tool_calls')], usage=None)
+            done = SimpleNamespace(content='Done', tool_calls=None, model_dump=lambda **_: {'role': 'assistant', 'content': 'Done'})
+            final = SimpleNamespace(id='done', choices=[SimpleNamespace(message=done, finish_reason='stop')], usage=None)
+            create = AsyncMock(side_effect=[unplanned, plan_response(), final, final])
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+            env = SimpleNamespace(exec=AsyncMock())
+            connection = SimpleNamespace(api_key='secret', model_id='model', resolved_base_url='https://example.com')
+            with patch.object(TeamAgent, 'model_connection', new_callable=lambda: property(lambda _: connection)), patch('team_agent.agent.AsyncOpenAI', return_value=client):
+                await agent.setup(env)
+                await agent.run('test', env, AgentContext())
+            env.exec.assert_not_awaited()
+            steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
+            self.assertIn('initial plan', steps[0]['tool_calls'][0]['result'])
+            self.assertEqual(create.await_args_list[1].kwargs['tool_choice']['function']['name'], 'update_plan')
 
     async def test_invalid_arguments_are_returned_to_model(self):
         with tempfile.TemporaryDirectory() as folder:

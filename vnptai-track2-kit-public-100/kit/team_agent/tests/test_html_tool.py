@@ -1,4 +1,7 @@
+import base64
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -38,7 +41,7 @@ class HtmlToolTests(unittest.TestCase):
                 self.assertEqual(result['status'], 200)
                 self.assertEqual(result['title'], 'Report')
                 self.assertEqual(result['items'][0]['text'], 'Sales today')
-                self.assertEqual(result['items'][1]['href'], f'http://127.0.0.1:{server.server_port}/app/orders')
+                self.assertEqual(next(x for x in result['items'] if x['kind'] == 'link')['href'], f'http://127.0.0.1:{server.server_port}/app/orders')
                 form = next(x for x in result['items'] if x['kind'] == 'form')
                 self.assertEqual(form['method'], 'POST')
                 self.assertEqual(form['controls'][1]['value'], '[redacted]')
@@ -73,6 +76,86 @@ class HtmlToolTests(unittest.TestCase):
                 args['offset'] = page['next_offset']
             self.assertEqual(len(seen), 100)
             self.assertEqual(seen[-1]['href'], '/99')
+
+    def test_filter_and_export_all_rows_without_preview_truncation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'page.html'
+            target = Path(folder) / 'rows.json'
+            text = 'X' * 350
+            path.write_text('<table><tr><th>Name</th><th>Status</th></tr>' +
+                            ''.join(f'<tr><td><a href="/items/{i}">{text}{i}</a></td><td>{"Done" if i % 2 == 0 else "New"}</td></tr>' for i in range(10)) + '</table>', encoding='utf-8')
+            args = {'path': str(path), 'section': 'rows', 'table_index': 0, 'filter_text': 'done',
+                    'filter_column': 1, 'count': 1, 'output_path': str(target)}
+            result = inspect_html(args)
+            self.assertEqual(result['total'], 5)
+            self.assertEqual(result['exported_count'], 5)
+            self.assertEqual(result['next_offset'], 1)
+            self.assertEqual(len(result['items'][0]['cells'][0]['text']), 200)
+            export = json.loads(target.read_text(encoding='utf-8'))
+            self.assertEqual(len(export['items']), 5)
+            self.assertEqual(export['items'][0]['cells'][0]['text'], text + '0')
+            self.assertEqual(export['items'][0]['cells'][0]['links'][0]['href'], '/items/0')
+            with self.assertRaises(FileExistsError):
+                inspect_html(args)
+            args['output_path'] = str(path)
+            with self.assertRaises(ValueError):
+                inspect_html(args)
+
+    def test_redirect_does_not_send_cookie_to_another_origin(self):
+        seen = []
+        class Destination(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('Cookie'))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'<title>Done</title>')
+            def log_message(self, *args):
+                pass
+        destination = HTTPServer(('127.0.0.1', 0), Destination)
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', f'http://127.0.0.1:{destination.server_port}/')
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        redirect = HTTPServer(('127.0.0.1', 0), Redirect)
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (redirect, destination)]
+        for thread in threads:
+            thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                cookie = Path(folder) / 'cookie'
+                cookie.write_text('session=secret')
+                result = inspect_html({'url': f'http://127.0.0.1:{redirect.server_port}/', 'cookie_file': str(cookie)})
+                self.assertEqual(result['title'], 'Done')
+                self.assertEqual(seen, [None])
+        finally:
+            for server in (redirect, destination):
+                server.shutdown()
+                server.server_close()
+            for thread in threads:
+                thread.join()
+
+    def test_overview_includes_prose_and_table_headers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'page.html'
+            path.write_text('<h1>Report</h1><p>Figures exclude refunds.</p><table><tr><th>Month</th><th>Total</th></tr></table>', encoding='utf-8')
+            items = inspect_html({'path': str(path)})['items']
+            self.assertEqual(next(x for x in items if x['kind'] == 'text')['text'], 'Figures exclude refunds.')
+            self.assertEqual(next(x for x in items if x['kind'] == 'table')['headers'], ['Month', 'Total'])
+
+    def test_helper_cli_exports_rows_in_one_call(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / 'page.html'
+            export = Path(folder) / 'out.json'
+            page.write_text('<table><tr><td>hello</td></tr></table>', encoding='utf-8')
+            payload = {'operation': 'inspect_html', 'args': {'path': str(page), 'section': 'rows', 'table_index': 0, 'output_path': str(export)}}
+            encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+            helper = Path(__file__).resolve().parents[1] / 'task_tools.py'
+            completed = subprocess.run([sys.executable, str(helper), encoded], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(completed.stdout)['exported_count'], 1)
+            self.assertEqual(json.loads(export.read_text())['items'][0]['cells'][0]['text'], 'hello')
 
     def test_source_and_size_validation(self):
         with self.assertRaises(ValueError):
