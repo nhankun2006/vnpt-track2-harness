@@ -22,8 +22,9 @@ from openai import AsyncOpenAI
 SYSTEM = """You are an agent solving a task in an isolated container. Use tools to inspect
 files, read task policies and perform the task. Follow the task instructions exactly;
 do not modify inputs when forbidden. Put deliverables at the specified paths, verify
-their contents and any changes in the application before finishing. Use Python or
-available command-line tools for data processing. For images use view_image; PDFs can
+their contents and any changes in the application before finishing. You may write and
+run scripts or use available command-line tools; choose a language and approach suited
+to the task and installed runtimes. For images use view_image; PDFs can
 be rendered with pdftoppm. For GUI tasks use the desktop API described in the task,
 inspect screenshots and act through that API. Do not invent missing information.
 Before finishing, independently read back the actual deliverables and application state,
