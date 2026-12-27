@@ -3,10 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fcntl
+import hashlib
 import json
+import math
 import mimetypes
+import random
+import tempfile
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from harbor.agents.base import AgentCapabilities, BaseAgent
@@ -41,6 +47,82 @@ RECENT_TOOL_EXCHANGES = 5
 COMPACT_TOOL_CHARS = 4000
 COMPACT_ERROR_CHARS = 8000
 VERIFY_STEPS = 4
+LLM_REQUEST_INTERVAL = 2.0
+LLM_RATE_LIMIT_RETRIES = 3
+LLM_BACKOFF_BASE = 2.0
+LLM_COOLDOWN_DIR = Path(tempfile.gettempdir()) / "vnpt-team-agent-cooldowns"
+
+
+def _retry_after_seconds(headers) -> float | None:
+    """Parse the provider's delay, including OpenAI's retry-after-ms header."""
+    def number(value):
+        try:
+            result = float(value)
+            return result if math.isfinite(result) and result >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    milliseconds = number(headers.get("retry-after-ms"))
+    if milliseconds is not None:
+        return milliseconds / 1000
+    value = headers.get("retry-after")
+    seconds = number(value)
+    if seconds is not None:
+        return seconds
+    if value:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return None
+
+
+class _RequestCoordinator:
+    """Coordinate request starts and 429 cooldowns across local processes."""
+
+    def __init__(self, base_url: str, api_key: str):
+        identity = hashlib.sha256((base_url.rstrip("/") + "\0" + api_key).encode()).hexdigest()
+        LLM_COOLDOWN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path = LLM_COOLDOWN_DIR / identity
+
+    def _update(self, delay: float, *, acquire: bool) -> float:
+        # flock protects the read/modify/write across independent Harbor workers.
+        with self.path.open("a+") as state:
+            fcntl.flock(state, fcntl.LOCK_EX)
+            state.seek(0)
+            try:
+                next_allowed = float(state.read())
+                if not math.isfinite(next_allowed):
+                    next_allowed = 0.0
+            except ValueError:
+                next_allowed = 0.0
+            # Persist wall time so a stale file remains valid across reboots.
+            now = time.time()
+            wait = max(0.0, next_allowed - now)
+            if not acquire or wait == 0:
+                next_allowed = max(next_allowed, now + delay)
+                state.seek(0)
+                state.truncate()
+                state.write(str(next_allowed))
+                state.flush()
+            return wait
+
+    async def acquire(self, deadline: float) -> bool:
+        while True:
+            if deadline - time.monotonic() <= 1:
+                return False
+            wait = self._update(LLM_REQUEST_INTERVAL, acquire=True)
+            if wait <= 0:
+                return True
+            if wait + 1 >= deadline - time.monotonic():
+                return False
+            await asyncio.sleep(wait)
+
+    def cooldown(self, delay: float) -> None:
+        self._update(delay, acquire=False)
 
 
 def _timestamp() -> str:
@@ -176,7 +258,9 @@ class TeamAgent(BaseAgent):
         model = connection.model_id
         if not connection.resolved_base_url or not secret or not model:
             raise ValueError("Missing model connection; check .env.team and track2 configuration")
-        client = AsyncOpenAI(base_url=connection.resolved_base_url, api_key=secret, timeout=90, max_retries=1)
+        # Handle 429 here so every retry participates in the shared cooldown.
+        client = AsyncOpenAI(base_url=connection.resolved_base_url, api_key=secret, timeout=90, max_retries=0)
+        coordinator = _RequestCoordinator(connection.resolved_base_url, secret)
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": instruction}]
         steps: list[dict] = []
         self._save(steps, secret)
@@ -201,12 +285,32 @@ class TeamAgent(BaseAgent):
                 steps.append(entry)
                 self._save(steps, secret)
                 request_started = time.monotonic()
-                # Propagate SDK infrastructure errors so track2 can apply its retry policy.
                 try:
-                    response = await asyncio.wait_for(client.chat.completions.create(
-                        model=model, messages=messages, tools=TOOLS, tool_choice="auto",
-                        parallel_tool_calls=False, max_tokens=4096, stream=False,
-                    ), timeout=remaining)
+                    last_rate_limit = None
+                    for attempt in range(LLM_RATE_LIMIT_RETRIES + 1):
+                        if not await coordinator.acquire(deadline):
+                            if last_rate_limit is not None:
+                                raise last_rate_limit
+                            raise TimeoutError("Insufficient time for the LLM request cooldown")
+                        try:
+                            response = await asyncio.wait_for(client.chat.completions.create(
+                                model=model, messages=messages, tools=TOOLS, tool_choice="auto",
+                                parallel_tool_calls=False, max_tokens=4096, stream=False,
+                            ), timeout=max(0.001, deadline - time.monotonic()))
+                            break
+                        except Exception as exc:
+                            if getattr(exc, "status_code", None) != 429:
+                                raise
+                            last_rate_limit = exc
+                            http_response = getattr(exc, "response", None)
+                            headers = http_response.headers if http_response is not None else {}
+                            retry_after = _retry_after_seconds(headers)
+                            delay = max(retry_after or 0.0, LLM_BACKOFF_BASE * 2 ** attempt + random.uniform(0, 1))
+                            coordinator.cooldown(delay)
+                            entry.setdefault("rate_limits", []).append({"attempt": attempt + 1, "retry_after": headers.get("retry-after"), "retry_after_ms": headers.get("retry-after-ms"), "cooldown_seconds": round(delay, 3)})
+                            self._save(steps, secret)
+                            if attempt == LLM_RATE_LIMIT_RETRIES:
+                                raise
                 except BaseException as exc:
                     entry["error"] = {"type": type(exc).__name__}
                     status = getattr(exc, "status_code", None)

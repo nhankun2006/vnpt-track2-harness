@@ -10,10 +10,21 @@ from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
 import httpx
 import openai
-from team_agent.agent import TeamAgent, _trim_history, COMPACT_TOOL_CHARS, COMPACT_ERROR_CHARS
+from team_agent.agent import TeamAgent, _trim_history, _RequestCoordinator, _retry_after_seconds, COMPACT_TOOL_CHARS, COMPACT_ERROR_CHARS
 
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for target, value in [("LLM_COOLDOWN_DIR", Path(directory.name)), ("LLM_REQUEST_INTERVAL", 0), ("LLM_BACKOFF_BASE", 0)]:
+            patcher = patch("team_agent.agent." + target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch("team_agent.agent.random.uniform", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def test_tool_loop_and_trajectory(self):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
@@ -53,7 +64,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             create = AsyncMock(side_effect=error)
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
-            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
+            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client), patch("team_agent.agent.LLM_RATE_LIMIT_RETRIES", 0):
                 await agent.setup(SimpleNamespace())
                 with self.assertRaises(openai.RateLimitError):
                     await agent.run("test", SimpleNamespace(), AgentContext())
@@ -62,6 +73,57 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(entry["response_id"])
             self.assertIn("finished_at", entry)
             self.assertGreaterEqual(entry["duration_ms"], 0)
+
+    async def test_rate_limit_retries_without_losing_task_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            http_response = httpx.Response(429, headers={"retry-after": "0"}, request=httpx.Request("POST", "https://example.com"))
+            error = openai.RateLimitError("limited", response=http_response, body=None)
+            msg = SimpleNamespace(content="Done", tool_calls=None, model_dump=lambda **_: {"role": "assistant", "content": "Done"})
+            response = SimpleNamespace(id="ok", choices=[SimpleNamespace(message=msg, finish_reason="stop")], usage=None)
+            create = AsyncMock(side_effect=[error, response, response])
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+            connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
+            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
+                await agent.setup(SimpleNamespace())
+                await agent.run("original task", SimpleNamespace(), AgentContext())
+            steps = json.loads((Path(folder) / "trajectory.json").read_text())["steps"]
+            self.assertEqual(create.await_count, 3)
+            self.assertEqual(steps[0]["rate_limits"][0]["retry_after"], "0")
+            self.assertEqual(steps[0]["response_id"], "ok")
+            self.assertEqual(create.await_args_list[1].kwargs["messages"][1]["content"], "original task")
+
+    async def test_shared_cooldown_and_deadline(self):
+        first = _RequestCoordinator("https://example.com/", "key")
+        second = _RequestCoordinator("https://example.com", "key")
+        other = _RequestCoordinator("https://example.com", "other-key")
+        first.cooldown(60)
+        import time
+        self.assertFalse(await second.acquire(time.monotonic() + 2))
+        self.assertTrue(await other.acquire(time.monotonic() + 2))
+
+    async def test_rate_limit_is_propagated_if_cooldown_exceeds_deadline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            http_response = httpx.Response(429, headers={"retry-after": "1000"}, request=httpx.Request("POST", "https://example.com"))
+            error = openai.RateLimitError("limited", response=http_response, body=None)
+            create = AsyncMock(side_effect=error)
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+            connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
+            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
+                await agent.setup(SimpleNamespace())
+                with self.assertRaises(openai.RateLimitError):
+                    await agent.run("test", SimpleNamespace(), AgentContext())
+            self.assertEqual(create.await_count, 1)
+            entry = json.loads((Path(folder) / "trajectory.json").read_text())["steps"][0]
+            self.assertEqual(entry["error"]["status_code"], 429)
+            self.assertEqual(entry["rate_limits"][0]["cooldown_seconds"], 1000)
+
+    def test_retry_after_header_formats(self):
+        self.assertEqual(_retry_after_seconds({"retry-after-ms": "1500"}), 1.5)
+        self.assertEqual(_retry_after_seconds({"retry-after": "4.5"}), 4.5)
+        self.assertEqual(_retry_after_seconds({"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"}), 0)
+        self.assertIsNone(_retry_after_seconds({"retry-after": "nan"}))
 
     async def test_final_verification_can_use_a_tool_before_finishing(self):
         with tempfile.TemporaryDirectory() as folder:
