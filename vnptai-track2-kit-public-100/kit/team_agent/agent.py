@@ -6,6 +6,7 @@ import base64
 import json
 import mimetypes
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from harbor.agents.base import AgentCapabilities, BaseAgent
@@ -29,6 +30,10 @@ MAX_STEPS = 60
 MAX_SECONDS = 540
 MAX_TOOL_CHARS = 16000
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _clip(text: str | None) -> str:
@@ -131,23 +136,45 @@ class TeamAgent(BaseAgent):
                 if remaining <= 1:
                     break
                 _trim_history(messages)
+                entry = {"response_id": None, "started_at": _timestamp(), "tool_calls": []}
+                steps.append(entry)
+                self._save(steps, secret)
+                request_started = time.monotonic()
                 # Propagate SDK infrastructure errors so track2 can apply its retry policy.
-                response = await asyncio.wait_for(client.chat.completions.create(
-                    model=model, messages=messages, tools=TOOLS, tool_choice="auto",
-                    parallel_tool_calls=False, max_tokens=4096, stream=False,
-                ), timeout=remaining)
+                try:
+                    response = await asyncio.wait_for(client.chat.completions.create(
+                        model=model, messages=messages, tools=TOOLS, tool_choice="auto",
+                        parallel_tool_calls=False, max_tokens=4096, stream=False,
+                    ), timeout=remaining)
+                except BaseException as exc:
+                    entry["error"] = {"type": type(exc).__name__}
+                    status = getattr(exc, "status_code", None)
+                    if isinstance(status, int):
+                        entry["error"]["status_code"] = status
+                    http_response = getattr(exc, "response", None)
+                    if http_response is not None:
+                        retry_after = http_response.headers.get("retry-after")
+                        if retry_after:
+                            entry["error"]["retry_after"] = retry_after
+                    raise
+                finally:
+                    entry["finished_at"] = _timestamp()
+                    entry["duration_ms"] = round((time.monotonic() - request_started) * 1000, 2)
+                    self._save(steps, secret)
                 if response.usage:
                     context.n_input_tokens += response.usage.prompt_tokens or 0
                     context.n_output_tokens += response.usage.completion_tokens or 0
+                    entry["usage"] = {"prompt_tokens": response.usage.prompt_tokens,
+                                      "completion_tokens": response.usage.completion_tokens,
+                                      "total_tokens": getattr(response.usage, "total_tokens", None)}
+                entry["response_id"] = response.id
                 if not response.choices:
-                    steps.append({"response_id": response.id, "error": "empty choices"})
+                    entry["error"] = {"type": "EmptyChoices"}
                     self._save(steps, secret)
                     break
                 choice = response.choices[0]
                 message = choice.message
-                entry = {"response_id": response.id, "finish_reason": choice.finish_reason,
-                         "content": message.content, "tool_calls": []}
-                steps.append(entry)
+                entry.update({"finish_reason": choice.finish_reason, "content": message.content})
                 self._save(steps, secret)
                 messages.append(message.model_dump(exclude_none=True))
                 if not message.tool_calls:
@@ -159,12 +186,24 @@ class TeamAgent(BaseAgent):
                     remaining = deadline - time.monotonic()
                     if remaining <= 1:
                         break
-                    result, image = await asyncio.wait_for(
-                        self._tool(call.function.name, call.function.arguments, environment, remaining), timeout=remaining)
+                    tool_entry = {"id": call.id, "name": call.function.name,
+                                  "arguments": call.function.arguments, "started_at": _timestamp()}
+                    entry["tool_calls"].append(tool_entry)
+                    self._save(steps, secret)
+                    tool_started = time.monotonic()
+                    try:
+                        result, image = await asyncio.wait_for(
+                            self._tool(call.function.name, call.function.arguments, environment, remaining), timeout=remaining)
+                    except BaseException as exc:
+                        tool_entry["error"] = {"type": type(exc).__name__}
+                        raise
+                    finally:
+                        tool_entry["finished_at"] = _timestamp()
+                        tool_entry["duration_ms"] = round((time.monotonic() - tool_started) * 1000, 2)
+                        self._save(steps, secret)
                     if secret:
                         result = result.replace(secret, "[REDACTED]")
-                    entry["tool_calls"].append({"id": call.id, "name": call.function.name,
-                                                "arguments": call.function.arguments, "result": result})
+                    tool_entry["result"] = result
                     self._save(steps, secret)
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
                     if image:
