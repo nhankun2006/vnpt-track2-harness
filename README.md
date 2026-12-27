@@ -39,6 +39,8 @@ Baseline gọi model mặc định qua gateway, thực thi shell và xem ảnh t
 
 Kiểm tra nhanh không cần Docker: `python -m unittest discover -s team_agent/tests`.
 
+Hướng dẫn tool đọc HTML có cấu trúc và phân trang: [HTML_TOOL.md](HTML_TOOL.md).
+
 ## Batch chính thức và đóng gói
 
 Sau khi kiểm tra harness trên các ví dụ, khôi phục đầy đủ `tasks/public/` từ kit gốc và chạy từ thư mục kit:
