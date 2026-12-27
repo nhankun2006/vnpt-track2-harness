@@ -8,9 +8,34 @@ from unittest.mock import AsyncMock, patch
 
 from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
+from harbor.models.trajectories.trajectory import Trajectory
 import httpx
 import openai
 from team_agent.agent import TeamAgent, _credential_paths, _trim_history, _RequestCoordinator, _retry_after_seconds, _response_diagnostics, COMPACT_TOOL_CHARS, COMPACT_ERROR_CHARS, MAX_ERROR_BODY_CHARS
+
+
+def read_trajectory(folder):
+    """Validate the saved ATIF and expose the model records to legacy behavior assertions."""
+    data = json.loads((Path(folder) / 'trajectory.json').read_text())
+    Trajectory.model_validate(data)
+    records = []
+    for step in data['steps']:
+        if step['source'] != 'agent' or step.get('extra', {}).get('kind') == 'batch_verification':
+            continue
+        record = dict(step.get('extra') or {})
+        record['content'] = step['message']
+        if 'metrics' in step:
+            record['usage'] = {k: v for k, v in step['metrics'].items() if k != 'extra'}
+        record['tool_calls'] = []
+        observations = {r['source_call_id']: r['content'] for r in step.get('observation', {}).get('results', [])}
+        for call in step.get('tool_calls', []):
+            detail = dict(call.get('extra') or {})
+            detail.update({'id': call['tool_call_id'], 'name': call['function_name'], 'arguments': detail.pop('raw_arguments', call['arguments'])})
+            if call['tool_call_id'] in observations:
+                detail['result'] = observations[call['tool_call_id']]
+            record['tool_calls'].append(detail)
+        records.append(record)
+    return {**data.get('extra', {}), 'steps': records}
 
 
 def plan_response():
@@ -69,7 +94,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             trajectory_text = (Path(folder) / 'trajectory.json').read_text()
             self.assertNotIn(session_value, trajectory_text)
             self.assertNotIn(gui_value, trajectory_text)
-            trajectory = json.loads(trajectory_text)
+            trajectory = read_trajectory(folder)
             self.assertTrue(all(item['loaded'] for item in trajectory['credential_guard']))
             result = trajectory['steps'][1]['tool_calls'][0]['result']
             self.assertIn('[REDACTED]', result)
@@ -77,6 +102,19 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(session_value, verifier_input)
             self.assertNotIn(gui_value, verifier_input)
             self.assertFalse(list(Path(folder).glob('credential-guard-*')))
+
+    async def test_partial_and_failed_saves_are_valid_atif(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            await agent.setup(SimpleNamespace())
+            snapshots = [[], [{'response_id': None, 'started_at': '2026-01-01T00:00:00Z', 'tool_calls': []}],
+                         [{'response_id': 'r', 'tool_calls': [{'id': 't', 'name': 'run_shell', 'arguments': '{bad', 'status': 'pending'}]}],
+                         [{'response_id': 'r', 'tool_calls': [], 'batch_verification': {'error': {'type': 'RateLimitError'}}}]]
+            for steps in snapshots:
+                agent._save(steps, None)
+                data = json.loads((Path(folder) / 'trajectory.json').read_text())
+                Trajectory.model_validate(data)
+            self.assertIn('RateLimitError', data['steps'][-1]['message'])
 
     async def test_credential_guard_records_unavailable_sources(self):
         import time
@@ -116,7 +154,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run("test", env, context)
             env.exec.assert_awaited_once()
             self.assertEqual(context.n_input_tokens, 13)
-            trajectory = json.loads((Path(folder) / "trajectory.json").read_text())
+            trajectory = read_trajectory(folder)
+            saved = json.loads((Path(folder) / "trajectory.json").read_text())
+            Trajectory.model_validate(saved)
+            self.assertEqual([s['extra']['response_id'] for s in saved['steps']], ['plan', 'r1', 'verifier', 'r2'])
+            self.assertEqual(saved['steps'][1]['tool_calls'][0]['arguments'], {'command': 'echo hello'})
+            self.assertIn('hello', saved['steps'][1]['observation']['results'][0]['content'])
+            self.assertEqual(json.loads(saved['steps'][2]['extra']['content'])['decision'], 'continue')
+            self.assertEqual(saved['steps'][3]['message'], 'Done')
             self.assertEqual(trajectory["plan"]["goal"], "Complete the user task")
             steps = trajectory["steps"]
             self.assertEqual([step["response_id"] for step in steps], ["plan", "r1", "r2"])
@@ -145,7 +190,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(SimpleNamespace())
                 with self.assertRaises(openai.RateLimitError):
                     await agent.run("test", SimpleNamespace(), AgentContext())
-            entry = json.loads((Path(folder) / "trajectory.json").read_text())["steps"][0]
+            entry = read_trajectory(folder)["steps"][0]
             self.assertEqual(entry["error"]["type"], "RateLimitError")
             self.assertEqual(entry["error"]["status_code"], 429)
             self.assertEqual(entry["error"]["retry_after"], "12")
@@ -167,7 +212,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
                 await agent.setup(SimpleNamespace())
                 await agent.run("original task", SimpleNamespace(), AgentContext())
-            steps = json.loads((Path(folder) / "trajectory.json").read_text())["steps"]
+            steps = read_trajectory(folder)["steps"]
             self.assertEqual(create.await_count, 3)
             self.assertEqual(steps[0]["rate_limits"][0]["retry_after"], "0")
             diagnostic = steps[0]["rate_limits"][0]["response"]
@@ -203,7 +248,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(openai.RateLimitError):
                     await agent.run("test", SimpleNamespace(), AgentContext())
             self.assertEqual(create.await_count, 1)
-            entry = json.loads((Path(folder) / "trajectory.json").read_text())["steps"][0]
+            entry = read_trajectory(folder)["steps"][0]
             self.assertEqual(entry["error"]["status_code"], 429)
             self.assertEqual(entry["rate_limits"][0]["cooldown_seconds"], 1000)
 
@@ -249,7 +294,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(SimpleNamespace())
                 await agent.run('test', SimpleNamespace(), AgentContext())
             self.assertEqual(create.await_count, 2)
-            steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
+            steps = read_trajectory(folder)['steps']
             self.assertEqual(steps[-1]['finish_reason'], 'length')
 
     async def test_batch_parallel_reads_then_write_verification_before_model(self):
@@ -294,7 +339,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([m['tool_call_id'] for m in messages if m.get('tool_call_id') in dict(names)], [id for id, _ in names])
             check = next(m['content'] for m in messages if m.get('tool_call_id') == 'check')
             self.assertIn('\"passed\": false', check)
-            trajectory = json.loads((Path(folder) / 'trajectory.json').read_text())
+            trajectory = read_trajectory(folder)
             self.assertEqual(trajectory['steps'][1]['batch_verification']['decision'], 'continue')
 
     async def test_two_batch_verification_repeats_without_verifying_first_batch(self):
@@ -308,13 +353,31 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(TeamAgent, 'model_connection', new_callable=lambda: property(lambda _: connection)), patch('team_agent.agent.AsyncOpenAI', return_value=client):
                 await agent.setup(SimpleNamespace())
                 await agent.run('test', SimpleNamespace(), AgentContext())
-            steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
+            steps = read_trajectory(folder)['steps']
             self.assertTrue(steps[0]['verification_pending'])
             self.assertEqual(steps[1]['batch_verification']['batch_count'], 2)
             self.assertEqual(steps[1]['batch_verification']['covered_steps'], [1, 2])
             self.assertTrue(steps[2]['verification_pending'])
             self.assertEqual(steps[3]['batch_verification']['batch_count'], 2)
             self.assertEqual(create.await_count, 7)
+            self.assertEqual(create.await_args_list[2].kwargs['max_tokens'], 1024)
+            self.assertEqual(create.await_args_list[5].kwargs['max_tokens'], 1024)
+
+    async def test_search_table_skill_uploads_and_reads_guidance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            skill = Path(__file__).parents[1] / 'skills' / 'table_mannipulate' / 'SKILL.md'
+            env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout=skill.read_text(), stderr='', return_code=0)))
+            result, image = await agent._tool('search_skill', '{"name":"table_mannipulate"}', env, 10)
+            source, target = env.upload_file.await_args.args
+            self.assertEqual(source, skill)
+            self.assertIn(target, env.exec.await_args.args[0])
+            self.assertIn('inspect_html', result)
+            self.assertIn('pandas', result)
+            self.assertIsNone(image)
+            missing, _ = await agent._tool('search_skill', '{"name":"../other"}', env, 10)
+            self.assertIn('Skill not found', missing)
+            env.upload_file.assert_awaited_once()
 
     async def test_five_read_calls_all_run_with_a_four_call_parallel_limit(self):
         import asyncio
@@ -347,7 +410,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run('test', SimpleNamespace(), AgentContext())
             self.assertEqual(count, 5)
             self.assertEqual(peak, 4)
-            steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
+            steps = read_trajectory(folder)['steps']
             self.assertEqual(len(steps[1]['tool_calls']), 5)
 
     async def test_verifier_stop_ends_loop_and_records_usage(self):
@@ -361,7 +424,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(SimpleNamespace())
                 await agent.run('test', SimpleNamespace(), context)
             self.assertEqual(create.await_count, 3)
-            entry = json.loads((Path(folder) / 'trajectory.json').read_text())['steps'][1]['batch_verification']
+            entry = read_trajectory(folder)['steps'][1]['batch_verification']
             self.assertEqual(entry['decision'], 'stop')
             self.assertEqual(entry['usage']['prompt_tokens'], 4)
             self.assertEqual(context.n_input_tokens, 10)
@@ -378,7 +441,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(TeamAgent, 'model_connection', new_callable=lambda: property(lambda _: connection)), patch('team_agent.agent.AsyncOpenAI', return_value=client):
                 await agent.setup(SimpleNamespace())
                 await agent.run('test', SimpleNamespace(), AgentContext())
-            entry = json.loads((Path(folder) / 'trajectory.json').read_text())['steps'][1]['batch_verification']
+            entry = read_trajectory(folder)['steps'][1]['batch_verification']
             self.assertTrue(entry['invalid_response'])
             self.assertEqual(entry['decision'], 'continue')
             self.assertTrue(any('invalid verdict' in (m.get('content') or '') for m in create.await_args_list[3].kwargs['messages'] if isinstance(m.get('content'), str)))
@@ -395,7 +458,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(SimpleNamespace())
                 with self.assertRaises(openai.RateLimitError):
                     await agent.run('test', SimpleNamespace(), AgentContext())
-            entry = json.loads((Path(folder) / 'trajectory.json').read_text())['steps'][1]['batch_verification']
+            entry = read_trajectory(folder)['steps'][1]['batch_verification']
             self.assertEqual(entry['error']['status_code'], 429)
             self.assertIn('VERIFIER_DIAGNOSTIC_ONLY', entry['rate_limits'][0]['response']['body'])
             for call in create.await_args_list:
@@ -446,7 +509,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(env)
                 await agent.run('test', env, AgentContext())
             env.exec.assert_not_awaited()
-            steps = json.loads((Path(folder) / 'trajectory.json').read_text())['steps']
+            steps = read_trajectory(folder)['steps']
             self.assertIn('initial plan', steps[0]['tool_calls'][0]['result'])
             self.assertEqual(create.await_args_list[1].kwargs['tool_choice']['function']['name'], 'update_plan')
 

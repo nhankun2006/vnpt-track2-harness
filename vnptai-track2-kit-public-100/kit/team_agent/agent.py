@@ -21,6 +21,8 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
+from team_agent.trajectory import to_atif
+
 SYSTEM = """You are an agent solving a task in an isolated container. Use tools to inspect
 files, read task policies and perform the task. Follow the task instructions exactly;
 do not modify inputs when forbidden. Put deliverables at the specified paths, verify
@@ -55,6 +57,8 @@ For large tables, filter or export rows for local script processing; avoid dumpi
 HTML into context. Use scripts, browser rendering or view_image when static HTML is
 insufficient, and verify data completeness. Do not use this preference to bypass task
 restrictions or replace required visual interaction.
+When a task involves extracting, cleaning, joining, aggregating or analyzing tabular
+data, call search_skill with name table_mannipulate and follow the returned guidance.
 Before finishing, independently read back the actual deliverables and application state,
 compare them to every task requirement, run appropriate deterministic checks, and fix
 any discrepancies. A successful command or structural check alone does not prove the
@@ -75,6 +79,7 @@ Reply with only a JSON object: {"decision":"continue" or "stop","feedback":"brie
 Do not copy or disclose cookies, credentials or other secrets in the feedback."""
 TOOLS = [
     {"type": "function", "function": {"name": "update_plan", "description": "State the user's concrete goal and work backwards to a few ordered mini-goals. Each mini-goal describes a necessary outcome and how to know it is achieved. Revise only for material changes, not routine status updates. Never include secrets.", "parameters": {"type": "object", "properties": {"goal": {"type": "string", "description": "User's desired outcome, deliverables and constraints"}, "mini_goals": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {"outcome": {"type": "string", "description": "Necessary intermediate outcome"}, "done_when": {"type": "string", "description": "Observable condition or evidence for this outcome"}}, "required": ["outcome", "done_when"], "additionalProperties": False}}}, "required": ["goal", "mini_goals"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "search_skill", "description": "Find and read task-specific guidance. For extracting, cleaning, joining or analyzing table data, request table_mannipulate.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name, e.g. table_mannipulate"}}, "required": ["name"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_shell", "description": "Run a shell command inside the task container. Commands are independent; use absolute paths or cd explicitly.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "Shell command"}}, "required": ["command"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "view_image", "description": "View a PNG or JPEG file in the task container, including a saved GUI screenshot.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path to a PNG or JPEG file"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_document", "description": "Read bounded portions of PDF, XLSX, DOCX or text. PDF offset is zero-based page; XLSX offset is zero-based row, DOCX offset is paragraph, text offset is line. Use next_char_offset for truncated text. First request for XLSX lists sheets. Scanned PDFs require image inspection.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "char_offset": {"type": "integer"}, "count": {"type": "integer"}, "sheet": {"type": "string"}, "data_only": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
@@ -330,7 +335,11 @@ class TeamAgent(BaseAgent):
 
     def _save(self, steps: list[dict], secret: str | None) -> None:
         # Atomic replacement keeps an up-to-date valid trajectory if a run is interrupted.
-        payload = json.dumps(self._redact_credentials({"agent": self.name(), "plan": getattr(self, "_plan", None), "credential_guard": getattr(self, "_credential_sources", []), "steps": steps}), ensure_ascii=False, indent=2)
+        trajectory = to_atif(steps, agent_name=self.name(), agent_version=self.version(),
+                             model_name=getattr(self, "_trajectory_model", None),
+                             plan=getattr(self, "_plan", None),
+                             credential_guard=getattr(self, "_credential_sources", []))
+        payload = json.dumps(self._redact_credentials(trajectory), ensure_ascii=False, indent=2)
         if secret:
             payload = payload.replace(secret, "[REDACTED]")
         path = self.logs_dir / "trajectory.json"
@@ -365,6 +374,13 @@ class TeamAgent(BaseAgent):
                     raise ValueError("command must be a non-empty string")
                 result = await environment.exec(command, timeout_sec=max(1, min(60, int(remaining))))
                 return f"exit_code: {result.return_code}\nstdout:\n{_clip(self._redact_credentials(result.stdout))}\nstderr:\n{_clip(self._redact_credentials(result.stderr))}", None
+            if name == "search_skill":
+                if set(args) != {"name"} or args["name"] != "table_mannipulate":
+                    return "Skill not found. Available skill: table_mannipulate.", None
+                target = f"/tmp/team_agent_skill_{uuid.uuid4().hex}.md"
+                await environment.upload_file(Path(__file__).with_name("skills") / "table_mannipulate" / "SKILL.md", target)
+                result = await environment.exec(f"cat {target}", timeout_sec=max(1, min(60, int(remaining))))
+                return f"exit_code: {result.return_code}\nstdout:\n{_clip(self._redact_credentials(result.stdout))}\nstderr:\n{_clip(self._redact_credentials(result.stderr))}", None
             if name in ("inspect_document", "inspect_html", "verify_evidence"):
                 payload = base64.urlsafe_b64encode(json.dumps({"operation": name, "args": args}, ensure_ascii=False).encode()).decode()
                 helper = f"/tmp/team_agent_task_tools_{uuid.uuid4().hex}.py"
@@ -397,6 +413,7 @@ class TeamAgent(BaseAgent):
         connection = self.model_connection
         secret = connection.api_key
         model = connection.model_id
+        self._trajectory_model = model
         if not connection.resolved_base_url or not secret or not model:
             raise ValueError("Missing model connection; check .env.team and track2 configuration")
         # Handle 429 here so every retry participates in the shared cooldown.
@@ -448,6 +465,12 @@ class TeamAgent(BaseAgent):
                                        "completion_tokens": response.usage.completion_tokens,
                                        "total_tokens": getattr(response.usage, "total_tokens", None)}
                 record["response_id"] = response.id
+                record["content"] = response.choices[0].message.content if response.choices else None
+                if "tool_calls" in record and response.choices:
+                    calls = getattr(response.choices[0].message, "tool_calls", None) or []
+                    record["tool_calls"] = [{"id": call.id, "name": call.function.name,
+                                             "arguments": call.function.arguments, "status": "pending"}
+                                            for call in calls]
                 return response
             except BaseException as exc:
                 record["error"] = {"type": type(exc).__name__}
@@ -518,7 +541,7 @@ class TeamAgent(BaseAgent):
                     if self._plan is None:
                         return False
                     name = call.function.name
-                    if name in ("inspect_document", "view_image", "verify_evidence"):
+                    if name in ("inspect_document", "view_image", "verify_evidence", "search_skill"):
                         return True
                     if name == "inspect_html":
                         try:
@@ -588,7 +611,7 @@ class TeamAgent(BaseAgent):
                 self._save(steps, secret)
                 verifier_messages = [{"role": "system", "content": VERIFIER_SYSTEM}] + messages[1:] + [
                     {"role": "user", "content": "Review the most recent two tool batches against the original task and goal. Return the requested JSON verdict."}]
-                verifier_response = await call_model(verification, messages=verifier_messages, max_tokens=512)
+                verifier_response = await call_model(verification, messages=verifier_messages, max_tokens=1024)
                 verdict_text = verifier_response.choices[0].message.content if verifier_response.choices else None
                 try:
                     verdict = json.loads(verdict_text or '')
