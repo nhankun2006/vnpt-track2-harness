@@ -240,6 +240,57 @@ def _html_text(node):
     return ' '.join(' '.join(parts).split())
 
 
+def _plain_html(root, resolve):
+    """Extract static body text in document order, preserving href targets."""
+    body = next(_nodes(root, {'body'}), root)
+    blocks = {'address', 'article', 'aside', 'blockquote', 'br', 'dd', 'div',
+              'dl', 'dt', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+              'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section',
+              'table', 'td', 'th', 'tr', 'ul'}
+    ignored = {'head', 'title', 'script', 'style', 'template', 'noscript'}
+    parts, stack = [], [(body, False)]
+    while stack:
+        item, closing = stack.pop()
+        if isinstance(item, str):
+            parts.append(item)
+            continue
+        if item.tag in ignored:
+            continue
+        if closing:
+            if item.attrs.get('href') is not None:
+                parts.append(' link: ' + resolve(item.attrs['href']) + ' ')
+            if item.tag in blocks:
+                parts.append('\n')
+            continue
+        if item.tag in blocks:
+            parts.append('\n')
+        stack.append((item, True))
+        stack.extend((child, False) for child in reversed(item.children))
+    return '\n'.join(line for line in (' '.join(line.split()) for line in ''.join(parts).splitlines()) if line)
+
+
+def _plain_page(text, args, source, status, title):
+    start = int(args.get('char_offset', 0))
+    if start < 0:
+        raise ValueError('char_offset must be nonnegative')
+    start = min(start, len(text))
+    result = {'source': source[:200], 'status': status, 'title': title, 'section': 'content',
+              'char_offset': start, 'text': '', 'next_char_offset': None,
+              'note': 'Static HTML; no JavaScript or CSS visibility. Text and links only.'}
+    low, high = start, min(len(text), start + LIMIT)
+    while low < high:
+        middle = (low + high + 1) // 2
+        result['text'] = text[start:middle]
+        result['next_char_offset'] = middle if middle < len(text) else None
+        if len(json.dumps(result, ensure_ascii=True)) <= LIMIT:
+            low = middle
+        else:
+            high = middle - 1
+    result['text'] = text[start:low]
+    result['next_char_offset'] = low if low < len(text) else None
+    return result
+
+
 class _SafeHTMLRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -258,8 +309,8 @@ def inspect_html(args):
     path = args.get('path')
     if bool(source) == bool(path):
         raise ValueError('provide exactly one of url or path')
-    section = args.get('section', 'overview')
-    if section not in ('overview', 'headings', 'text', 'links', 'forms', 'tables', 'rows'):
+    section = args.get('section', 'content')
+    if section not in ('content', 'overview', 'headings', 'text', 'links', 'forms', 'tables', 'rows'):
         raise ValueError('invalid section')
     offset, count = int(args.get('offset', 0)), int(args.get('count', 20))
     if offset < 0 or not 1 <= count <= 100:
@@ -301,6 +352,8 @@ def inspect_html(args):
     resolve = lambda value: urllib.parse.urljoin(base_url, value or '')
     title_node = next(_nodes(root, {'title'}), None)
     title = _html_text(title_node)[:120] if title_node else ''
+    if section == 'content':
+        return _plain_page(_plain_html(root, resolve), args, source or str(path), status, title)
     tables = list(_nodes(root, {'table'}))
 
     def table_info(index, table):

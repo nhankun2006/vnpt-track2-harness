@@ -36,7 +36,7 @@ class HtmlToolTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as folder:
                 cookie = Path(folder) / 'cookie'
                 cookie.write_text('session=test')
-                args = {'url': f'http://127.0.0.1:{server.server_port}/report', 'cookie_file': str(cookie)}
+                args = {'url': f'http://127.0.0.1:{server.server_port}/report', 'cookie_file': str(cookie), 'section': 'overview'}
                 result = inspect_html(args)
                 self.assertEqual(result['status'], 200)
                 self.assertEqual(result['title'], 'Report')
@@ -45,6 +45,8 @@ class HtmlToolTests(unittest.TestCase):
                 form = next(x for x in result['items'] if x['kind'] == 'form')
                 self.assertEqual(form['method'], 'POST')
                 self.assertEqual(form['controls'][1]['value'], '[redacted]')
+                plain = inspect_html({'url': args['url'], 'cookie_file': str(cookie)})
+                self.assertIn(f'Orders link: http://127.0.0.1:{server.server_port}/app/orders', plain['text'])
                 args.update(section='tables')
                 self.assertEqual([x['row_count'] for x in inspect_html(args)['items']], [3, 1])
                 args.update(section='rows', table_index=0, offset=1, count=1)
@@ -60,6 +62,42 @@ class HtmlToolTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_default_plain_content_strips_tags_keeps_text_and_link_targets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'page.html'
+            path.write_text('<html><head><title>Title</title><style>noise</style></head><body>'
+                            '<div>Hello <strong>world</strong> &amp; team <a href="/orders"><span>Orders</span></a></div>'
+                            '<table><tr><td>One</td><td>Two</td></tr></table>'
+                            '<script>hidden script</script><template>hidden template</template></body></html>', encoding='utf-8')
+            result = inspect_html({'path': str(path)})
+            self.assertEqual(result['section'], 'content')
+            self.assertEqual(result['title'], 'Title')
+            self.assertIn('Hello world & team Orders link: /orders', result['text'])
+            self.assertIn('One', result['text'])
+            self.assertIn('Two', result['text'])
+            self.assertNotIn('<strong>', result['text'])
+            self.assertNotIn('hidden script', result['text'])
+            self.assertNotIn('hidden template', result['text'])
+            self.assertIsNone(result['next_char_offset'])
+
+    def test_default_plain_content_continues_without_losing_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'long.html'
+            expected = 'Việt Nam ' * 1500 + 'end'
+            path.write_text('<body><div>' + expected + '</div></body>', encoding='utf-8')
+            args = {'path': str(path)}
+            pages = []
+            while True:
+                page = inspect_html(args)
+                self.assertLessEqual(len(json.dumps(page, ensure_ascii=True)), LIMIT)
+                pages.append(page['text'])
+                if page['next_char_offset'] is None:
+                    break
+                self.assertGreater(page['next_char_offset'], args.get('char_offset', 0))
+                args['char_offset'] = page['next_char_offset']
+            self.assertGreater(len(pages), 1)
+            self.assertEqual(''.join(pages), expected)
 
     def test_output_budget_and_continuation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -141,7 +179,7 @@ class HtmlToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'page.html'
             path.write_text('<h1>Report</h1><p>Figures exclude refunds.</p><table><tr><th>Month</th><th>Total</th></tr></table>', encoding='utf-8')
-            items = inspect_html({'path': str(path)})['items']
+            items = inspect_html({'path': str(path), 'section': 'overview'})['items']
             self.assertEqual(next(x for x in items if x['kind'] == 'text')['text'], 'Figures exclude refunds.')
             self.assertEqual(next(x for x in items if x['kind'] == 'table')['headers'], ['Month', 'Total'])
 
