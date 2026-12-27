@@ -69,11 +69,28 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Invalid tool arguments", result)
             self.assertIsNone(image)
 
-    def test_history_trimming_keeps_tool_exchange_together(self):
+    def test_history_compacts_old_tools_and_preserves_recent_exchanges(self):
         messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
-        messages.extend([{"role": "assistant", "content": "a" * 120001}, {"role": "tool", "content": "old", "tool_call_id": "1"}, {"role": "assistant", "content": "latest"}, {"role": "tool", "content": "new", "tool_call_id": "2"}])
+        for i in range(6):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": str(i), "function": {"name": "run_shell", "arguments": json.dumps({"command": f"echo {i}"})}}]},
+                {"role": "tool", "tool_call_id": str(i), "content": "exit_code: 0\nstdout:\n" + "x" * 21000 + "\nstderr:\n"},
+            ])
+        recent = [dict(message) for message in messages[4:]]
         _trim_history(messages)
-        self.assertEqual([m.get("content") for m in messages], ["system", "task", "latest", "new"])
+        self.assertEqual(messages[2]["tool_calls"][0]["function"]["arguments"], '{"command": "echo 0"}')
+        self.assertEqual(messages[3]["content"], "exit_code: 0\n[Tool output compacted.]")
+        self.assertEqual(messages[4:], recent)
+
+    def test_history_preserves_old_tool_errors(self):
+        messages = [{"role": "system", "content": "system"}, {"role": "user", "content": "task"}]
+        for i in range(6):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": str(i), "function": {"name": "run_shell", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": str(i), "content": "Tool failed: broken" if i == 0 else "x" * 25000},
+            ])
+        _trim_history(messages)
+        self.assertEqual(messages[3]["content"], "Tool failed: broken")
 
 
 if __name__ == "__main__":

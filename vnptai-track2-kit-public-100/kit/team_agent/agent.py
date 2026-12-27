@@ -30,6 +30,8 @@ MAX_STEPS = 60
 MAX_SECONDS = 540
 MAX_TOOL_CHARS = 16000
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+HISTORY_LIMIT_CHARS = 120000
+RECENT_TOOL_EXCHANGES = 5
 
 
 def _timestamp() -> str:
@@ -45,19 +47,40 @@ def _clip(text: str | None) -> str:
 
 
 def _trim_history(messages: list[dict]) -> None:
-    """Drop old complete exchanges before context grows beyond the model budget."""
+    """Compact old tool results while retaining recent complete exchanges."""
     def size(message: dict) -> int:
         content = message.get("content")
         if isinstance(content, list):
             return sum(8000 if item.get("type") == "image_url" else len(item.get("text", "")) for item in content)
         return len(json.dumps(message, ensure_ascii=False))
 
-    while sum(size(message) for message in messages) > 120000:
-        # Preserve system, task, and at least the latest complete assistant exchange.
-        starts = [i for i in range(2, len(messages)) if messages[i].get("role") == "assistant"]
-        if len(starts) < 2:
-            break
-        del messages[starts[0]:starts[1]]
+    if sum(size(message) for message in messages) <= HISTORY_LIMIT_CHARS:
+        return
+
+    starts = [i for i in range(2, len(messages)) if messages[i].get("role") == "assistant"]
+    tool_starts = [i for i in starts if messages[i].get("tool_calls")]
+    if len(tool_starts) <= RECENT_TOOL_EXCHANGES:
+        return
+    cutoff = tool_starts[-RECENT_TOOL_EXCHANGES]
+    calls = {
+        call.get("id"): call.get("function", {}).get("name")
+        for message in messages[2:cutoff]
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls", [])
+    }
+    for message in messages[2:cutoff]:
+        if message.get("role") == "tool":
+            content = message.get("content") or ""
+            first_line = content.split("\n", 1)[0]
+            if calls.get(message.get("tool_call_id")) == "run_shell" and first_line.startswith("exit_code: "):
+                message["content"] = first_line + "\n[Tool output compacted.]"
+            elif content.startswith("Image loaded:"):
+                message["content"] = content
+            else:
+                # Preserve errors, which do not have an exit code.
+                message["content"] = _clip(content)
+        elif message.get("role") == "user" and isinstance(message.get("content"), list):
+            message["content"] = "[Earlier tool image compacted.]"
 
 
 class TeamAgent(BaseAgent):
