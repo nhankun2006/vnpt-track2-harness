@@ -53,9 +53,7 @@ def verifier_response(decision="continue", feedback="More evidence is needed."):
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        for target, value in [("LLM_COOLDOWN_DIR", Path(directory.name)), ("LLM_REQUEST_INTERVAL", 0), ("LLM_BACKOFF_BASE", 0)]:
+        for target, value in [("LLM_REQUEST_INTERVAL", 0), ("LLM_BACKOFF_BASE", 0)]:
             patcher = patch("team_agent.agent." + target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -115,6 +113,34 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 data = json.loads((Path(folder) / 'trajectory.json').read_text())
                 Trajectory.model_validate(data)
             self.assertIn('RateLimitError', data['steps'][-1]['message'])
+
+    async def test_retry_restores_separate_attempt_trajectories_after_harbor_deletes_logs(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder) / 'agent'
+            connection = SimpleNamespace(api_key='secret', model_id='model', resolved_base_url='https://example.com')
+            http_response = httpx.Response(429, request=httpx.Request('POST', 'https://example.com'))
+            error = openai.RateLimitError('limited', response=http_response, body=None)
+            final_message = SimpleNamespace(content='Done', tool_calls=None, model_dump=lambda **_: {'role': 'assistant', 'content': 'Done'})
+            final = SimpleNamespace(id='final', choices=[SimpleNamespace(message=final_message, finish_reason='stop')], usage=None)
+            create = AsyncMock(side_effect=[error, plan_response(), final])
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+            with patch.object(TeamAgent, 'model_connection', new_callable=lambda: property(lambda _: connection)), patch('team_agent.agent.AsyncOpenAI', return_value=client):
+                first = TeamAgent(logs_dir=logs)
+                await first.setup(SimpleNamespace())
+                with self.assertRaises(openai.RateLimitError):
+                    await first.run('test', SimpleNamespace(), AgentContext())
+                shutil.rmtree(logs)
+                second = TeamAgent(logs_dir=logs)
+                await second.setup(SimpleNamespace())
+                await second.run('test', SimpleNamespace(), AgentContext())
+            snapshots = [json.loads(p.read_text()) for p in (logs / 'attempts').glob('*.json')]
+            self.assertEqual(len(snapshots), 2)
+            for snapshot in snapshots:
+                Trajectory.model_validate(snapshot)
+            self.assertTrue(any('RateLimitError' in json.dumps(s) for s in snapshots))
+            self.assertTrue(any(s['steps'][-1]['message'] == 'Done' for s in snapshots))
+            self.assertEqual(json.loads((logs / 'trajectory.json').read_text())['steps'][-1]['message'], 'Done')
 
     async def test_credential_guard_records_unavailable_sources(self):
         import time
@@ -186,7 +212,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             create = AsyncMock(side_effect=error)
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
-            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client), patch("team_agent.agent.LLM_RATE_LIMIT_RETRIES", 0):
+            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
                 await agent.setup(SimpleNamespace())
                 with self.assertRaises(openai.RateLimitError):
                     await agent.run("test", SimpleNamespace(), AgentContext())
@@ -195,6 +221,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(entry["error"]["status_code"], 429)
             self.assertEqual(entry["error"]["retry_after"], "12")
             self.assertEqual(entry["error"]["response"]["headers"]["retry-after"], "12")
+            self.assertEqual(create.await_count, 1)
             self.assertIsNone(entry["response_id"])
             self.assertIn("finished_at", entry)
             self.assertGreaterEqual(entry["duration_ms"], 0)
@@ -209,7 +236,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             create = AsyncMock(side_effect=[error, plan_response(), response])
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
             connection = SimpleNamespace(api_key="secret", model_id="model", resolved_base_url="https://example.com")
-            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client):
+            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: connection)), patch("team_agent.agent.AsyncOpenAI", return_value=client), patch("team_agent.agent.LLM_RATE_LIMIT_RETRIES", 1):
                 await agent.setup(SimpleNamespace())
                 await agent.run("original task", SimpleNamespace(), AgentContext())
             steps = read_trajectory(folder)["steps"]
@@ -226,14 +253,13 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             for call in create.await_args_list:
                 self.assertNotIn("DIAGNOSTIC_ONLY", json.dumps(call.kwargs["messages"]))
 
-    async def test_shared_cooldown_and_deadline(self):
-        first = _RequestCoordinator("https://example.com/", "key")
-        second = _RequestCoordinator("https://example.com", "key")
-        other = _RequestCoordinator("https://example.com", "other-key")
+    async def test_cooldown_is_local_and_respects_deadline(self):
+        first = _RequestCoordinator()
+        second = _RequestCoordinator()
         first.cooldown(60)
         import time
-        self.assertFalse(await second.acquire(time.monotonic() + 2))
-        self.assertTrue(await other.acquire(time.monotonic() + 2))
+        self.assertFalse(await first.acquire(time.monotonic() + 2))
+        self.assertTrue(await second.acquire(time.monotonic() + 2))
 
     async def test_rate_limit_is_propagated_if_cooldown_exceeds_deadline(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -362,13 +388,21 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(create.await_count, 7)
             self.assertEqual(create.await_args_list[2].kwargs['max_tokens'], 1024)
             self.assertEqual(create.await_args_list[5].kwargs['max_tokens'], 1024)
+            advisor_prompt = create.await_args_list[2].kwargs['messages'][0]['content']
+            self.assertIn('verifier and advisor', advisor_prompt)
+            self.assertIn('search_skill', advisor_prompt)
+            self.assertIn('table_manipulate', advisor_prompt)
+            self.assertIn('do not recommend reading it again', advisor_prompt)
+            self.assertIn('even before the agent has opened a table', advisor_prompt)
+            self.assertIn('{"name":"table_manipulate"}', advisor_prompt)
+            self.assertIn('A failed call is not a successful read', advisor_prompt)
 
     async def test_search_table_skill_uploads_and_reads_guidance(self):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
-            skill = Path(__file__).parents[1] / 'skills' / 'table_mannipulate' / 'SKILL.md'
+            skill = Path(__file__).parents[1] / 'skills' / 'table_manipulate' / 'SKILL.md'
             env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout=skill.read_text(), stderr='', return_code=0)))
-            result, image = await agent._tool('search_skill', '{"name":"table_mannipulate"}', env, 10)
+            result, image = await agent._tool('search_skill', '{"name":"table_manipulate"}', env, 10)
             source, target = env.upload_file.await_args.args
             self.assertEqual(source, skill)
             self.assertIn(target, env.exec.await_args.args[0])

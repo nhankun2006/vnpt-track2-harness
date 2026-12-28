@@ -1,5 +1,5 @@
 ---
-name: table_mannipulate
+name: table_manipulate
 description: Extract, clean, join, aggregate, and verify tabular data using CSV and pandas.
 ---
 
