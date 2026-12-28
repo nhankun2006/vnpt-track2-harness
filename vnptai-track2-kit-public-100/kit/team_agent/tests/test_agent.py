@@ -499,6 +499,23 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('VERIFIER_DIAGNOSTIC_ONLY', json.dumps(call.kwargs['messages']))
             self.assertNotIn('decision', entry)
 
+    async def test_execute_code_dispatches_runner_and_preserves_source(self):
+        import base64
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout='result\n', stderr='', return_code=0)))
+            code = 'print("hello $(not a shell command)")'
+            result, image = await agent._tool('execute_code', json.dumps({'code': code}), env, 10)
+            self.assertEqual(env.upload_file.await_count, 2)
+            command = env.exec.await_args.args[0]
+            self.assertEqual(base64.urlsafe_b64decode(command.split()[-1]).decode(), code)
+            self.assertNotIn('$(not a shell command)', command)
+            self.assertIn('result', result)
+            self.assertIsNone(image)
+            rejected, _ = await agent._tool('execute_code', json.dumps({'code': 'x' * 12001}), env, 10)
+            self.assertIn('Invalid tool arguments', rejected)
+            self.assertEqual(env.upload_file.await_count, 2)
+
     async def test_inspect_html_dispatches_helper(self):
         import base64
         with tempfile.TemporaryDirectory() as folder:

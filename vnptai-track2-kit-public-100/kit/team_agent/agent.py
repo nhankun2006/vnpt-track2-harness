@@ -35,6 +35,10 @@ names, not as shell commands: `search_skill` reads a named skill and returns its
 `inspect_document` reads documents; `inspect_html` reads static web pages and tables;
 `run_shell` runs commands in the task container; `view_image` shows an image from it; and
 `verify_evidence` checks explicitly stated conditions. `update_plan` records the plan.
+`execute_code` runs Python in the task container and can compose inspect_html,
+inspect_document, verify_evidence and table_rows in one call; print concise results.
+Use table_rows to process all rows of one static HTML page in memory. Follow website
+pagination and task restrictions, and verify extracted data before calculating.
 The harness handles any file transfers needed for these tools; upload_file and
 download_file are internal APIs, not tools you can call. Task services may be simulated.
 First understand the user's concrete goal, required deliverables and constraints. Work
@@ -98,6 +102,7 @@ Do not copy or disclose cookies, credentials or other secrets in the feedback.""
 TOOLS = [
     {"type": "function", "function": {"name": "update_plan", "description": "State the user's concrete goal and work backwards to a few ordered mini-goals. Each mini-goal describes a necessary outcome and how to know it is achieved. Revise only for material changes, not routine status updates. Never include secrets.", "parameters": {"type": "object", "properties": {"goal": {"type": "string", "description": "User's desired outcome, deliverables and constraints"}, "mini_goals": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {"outcome": {"type": "string", "description": "Necessary intermediate outcome"}, "done_when": {"type": "string", "description": "Observable condition or evidence for this outcome"}}, "required": ["outcome", "done_when"], "additionalProperties": False}}}, "required": ["goal", "mini_goals"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "search_skill", "description": "Find and read task-specific guidance. For extracting, cleaning, joining or analyzing table data, request table_manipulate.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name, e.g. table_manipulate"}}, "required": ["name"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "execute_code", "description": "Run Python code in the task container to compose tool operations and calculate without returning intermediate data to the model. Available functions: inspect_html(**kwargs), inspect_document(**kwargs), verify_evidence(**kwargs) accept the corresponding tool parameters; table_rows(url=... or path=..., table_index=..., cookie_file=..., optional filter_text/filter_column) returns the full exported row JSON for one static HTML page, including header cells and links. Follow website pagination separately. Use print for concise results; ordinary Python, installed packages and file access are available under task restrictions. Code may modify the container, like run_shell. Bounded output and time; check errors and completeness.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute; print results"}}, "required": ["code"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_shell", "description": "Run a shell command inside the task container. Commands are independent; use absolute paths or cd explicitly.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "Shell command"}}, "required": ["command"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "view_image", "description": "View a PNG or JPEG file in the task container, including a saved GUI screenshot.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path to a PNG or JPEG file"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_document", "description": "Read bounded portions of PDF, XLSX, DOCX or text. PDF offset is zero-based page; XLSX offset is zero-based row, DOCX offset is paragraph, text offset is line. Use next_char_offset for truncated text. First request for XLSX lists sheets. Scanned PDFs require image inspection.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "char_offset": {"type": "integer"}, "count": {"type": "integer"}, "sheet": {"type": "string"}, "data_only": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
@@ -387,6 +392,18 @@ class TeamAgent(BaseAgent):
                 target = f"/tmp/team_agent_skill_{uuid.uuid4().hex}.md"
                 await environment.upload_file(Path(__file__).with_name("skills") / "table_manipulate" / "SKILL.md", target)
                 result = await environment.exec(f"cat {target}", timeout_sec=max(1, min(60, int(remaining))))
+                return f"exit_code: {result.return_code}\nstdout:\n{_clip(self._redact_credentials(result.stdout))}\nstderr:\n{_clip(self._redact_credentials(result.stderr))}", None
+            if name == "execute_code":
+                code = args.get("code")
+                if set(args) != {"code"} or not isinstance(code, str) or not code.strip() or len(code) > 12000:
+                    raise ValueError("code must be a nonempty Python string of at most 12000 characters")
+                identity = uuid.uuid4().hex
+                helper = f"/tmp/team_agent_task_tools_{identity}.py"
+                runner = f"/tmp/team_agent_code_mode_{identity}.py"
+                await environment.upload_file(Path(__file__).with_name("task_tools.py"), helper)
+                await environment.upload_file(Path(__file__).with_name("code_mode.py"), runner)
+                payload = base64.urlsafe_b64encode(code.encode('utf-8')).decode('ascii')
+                result = await environment.exec(f"python3 {runner} {helper} {payload}", timeout_sec=max(1, min(60, int(remaining))))
                 return f"exit_code: {result.return_code}\nstdout:\n{_clip(self._redact_credentials(result.stdout))}\nstderr:\n{_clip(self._redact_credentials(result.stderr))}", None
             if name in ("inspect_document", "inspect_html", "verify_evidence"):
                 payload = base64.urlsafe_b64encode(json.dumps({"operation": name, "args": args}, ensure_ascii=False).encode()).decode()

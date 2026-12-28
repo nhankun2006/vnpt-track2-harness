@@ -23,6 +23,8 @@ Tool `verify_evidence` cung cấp ba loại check đọc-only: `file` kiểm tra
 
 Tool `inspect_html` đọc HTML tĩnh có cấu trúc và giới hạn output; xem [hướng dẫn ở root repo](../../../HTML_TOOL.md).
 
+Tool `execute_code` chạy Python trong container task và cho phép kết hợp `inspect_html`, `inspect_document`, `verify_evidence` và `table_rows` trong một lần gọi. Dữ liệu trung gian ở lại trong tiến trình Python; chỉ stdout/stderr giới hạn được đưa về model. `table_rows` lấy toàn bộ dòng của một trang HTML tĩnh, gồm header, không tự phân trang web. Code có quyền như `run_shell` trong môi trường task, không phải sandbox bổ sung. Xem [CODE_MODE.md](../../../CODE_MODE.md) để biết API, ví dụ và giới hạn.
+
 Khi xử lý dữ liệu bảng, agent được hướng dẫn gọi `search_skill` với đối số `{"name":"table_manipulate"}`. Verifier đồng thời làm advisor: ngay từ lượt kiểm tra đầu tiên, kể cả trước khi mở bảng, verifier được hướng dẫn nhận diện task cần xử lý bảng và nhắc gọi tool với đúng đối số trong feedback `continue` nếu chưa đọc skill thành công; lời gọi thất bại chưa được tính là đã đọc. Khi đã đọc thành công thì không nhắc lại. Tool trả nội dung [skill](skills/table_manipulate/SKILL.md), hướng dẫn xuất các dòng HTML bằng `inspect_html` sang JSON, chuyển sang CSV và dùng pandas để xử lý nếu có sẵn hoặc được phép cài. Nếu không thể dùng pandas, skill hướng dẫn dùng `csv` của Python. Agent vẫn cần kiểm tra phân trang, tính đầy đủ và các quy tắc nghiệp vụ. Cả việc verifier đưa lời khuyên và agent gọi tool đều phụ thuộc model, không được harness cưỡng chế.
 
 Với job cũ được tạo trước khi agent ghi ATIF, tạo bản sao trajectory để xem trong Harbor View (không sửa thư mục job gốc):
