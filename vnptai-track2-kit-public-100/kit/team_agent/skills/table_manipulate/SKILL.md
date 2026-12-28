@@ -16,8 +16,10 @@ source, authentication, interaction, and output restrictions; never use hidden a
    preview `offset` and `count` do not fetch other website pages. Inspect other file
    formats with the appropriate tools. Use another method when static HTML is insufficient
    or the task requires visual interaction.
-   For code-based analysis, `execute` provides `inspect_html(**kwargs)` and
-   `table_rows(**kwargs)` in one Python execution. `table_rows` returns all rows of
+   For code-based analysis, `execute` injects `tools.inspect_html(**kwargs)` and
+   `tools.table_rows(**kwargs)` in one Python execution; do not import them. Call
+   `describe` with `name=table_rows, kind=python_api` for a working example.
+   `tools.table_rows` returns all rows of
    one static page as a dictionary with `items`; each row has `cells` with `text` and
    `links`. It includes header rows and does not fetch other website pages.
 3. Process the exported JSON directly, convert it to a pandas DataFrame, or export CSV

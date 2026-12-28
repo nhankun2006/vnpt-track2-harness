@@ -6,13 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from team_agent.agent import _describe_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_code(source):
     payload = base64.urlsafe_b64encode(source.encode()).decode()
-    return subprocess.run([sys.executable, str(ROOT / 'code_mode.py'), str(ROOT / 'task_tools.py'), payload],
+    return subprocess.run([sys.executable, str(ROOT / 'code_mode.py'), str(ROOT / 'task_tools.py'),
+                           str(ROOT / 'skills' / 'table_manipulate' / 'SKILL.md'), payload],
                           capture_output=True, text=True, timeout=10)
 
 
@@ -28,11 +30,11 @@ class CodeModeTests(unittest.TestCase):
             note.write_text('Use all rows\n', encoding='utf-8')
             source = f'''
 import json
-tables = inspect_html(path={str(html)!r}, section='tables')
-table = table_rows(path={str(html)!r}, table_index=tables['items'][0]['index'])
+tables = tools.inspect_html(path={str(html)!r}, section='tables')
+table = tools.table_rows(path={str(html)!r}, table_index=tables['items'][0]['index'])
 rows = table['items'][1:]
-rules = inspect_document(path={str(note)!r})
-check = verify_evidence(kind='file', path={str(note)!r})
+rules = tools.inspect_document(path={str(note)!r})
+check = tools.verify_evidence(kind='file', path={str(note)!r})
 print(json.dumps({{'count': len(rows), 'sum': sum(int(r['cells'][1]['text']) for r in rows),
                    'first_id': rows[0]['cells'][0]['text'], 'rule': rules['text'], 'check': check}}))
 '''
@@ -54,3 +56,18 @@ print(json.dumps({{'count': len(rows), 'sum': sum(int(r['cells'][1]['text']) for
         result = run_code("table_rows(path='/missing.html', table_index=0, count=1)")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('table_rows controls', result.stderr)
+
+    def test_published_python_api_examples_execute(self):
+        for name in ('inspect_html', 'inspect_document', 'verify_evidence', 'table_rows', 'search_skill'):
+            with self.subTest(name=name):
+                entry = _describe_catalog(name, 'python_api')['matches'][0]
+                result = run_code(entry['example'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_skill_can_be_read_in_code_and_unknown_skill_is_rejected(self):
+        result = run_code("print('pandas' in tools.search_skill(name='table_manipulate'))")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'True')
+        result = run_code("tools.search_skill(name='../other')")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Skill not found', result.stderr)

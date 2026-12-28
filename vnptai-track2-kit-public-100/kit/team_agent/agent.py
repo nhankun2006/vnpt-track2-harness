@@ -37,10 +37,12 @@ names, not as shell commands: `search_skill` reads a named skill and returns its
 `inspect_document` reads documents; `inspect_html` reads static web pages and tables;
 `run_shell` runs commands in the task container; `view_image` shows an image from it; and
 `verify_evidence` checks explicitly stated conditions. `update_plan` records the plan.
-`search` discovers available tools, Python APIs and skills by task or keyword.
-`execute` runs Python in the task container and can compose inspect_html,
-inspect_document, verify_evidence and table_rows in one call; print concise results.
-Use table_rows to process all rows of one static HTML page in memory. Follow website
+`search` discovers available tools, Python APIs and skills by task or keyword; `describe`
+returns exact signatures, result shapes and examples. `execute` runs Python in the task
+container with a pre-injected `tools` namespace: use `tools.inspect_html(...)`,
+`tools.inspect_document(...)`, `tools.verify_evidence(...)`, `tools.table_rows(...)`
+and `tools.search_skill(name="table_manipulate")`. Do not import these as modules.
+Use tools.table_rows to process all rows of one static HTML page in memory. Follow website
 pagination and task restrictions, and verify extracted data before calculating.
 For PDFs, read every relevant page using total_pages and next_page_offset from
 inspect_document. truncated=false only means the current page was not cut short;
@@ -56,9 +58,12 @@ small ordered list of mini-goals, then execute using the tool-observe loop. Mini
 are meaningful states or evidence, not a checklist of commands or individual tool calls.
 Update the plan only if the goal, assumptions or approach materially change; do not call
 the planning tool just to report routine progress. Group independent deterministic work
-when appropriate; do not batch dependent operations. Before each next action, briefly assess the preceding results against the goal: what evidence
+when appropriate; do not batch dependent operations. Aim to finish in about ten model
+turns when feasible by composing operations in execute and batching independent reads;
+do not skip necessary data, calculations or verification to meet that target.
+Before each next action, briefly assess the preceding results against the goal: what evidence
 is established, what is missing or failed, and what should happen next. Do not rely solely
-on the separate verifier; report this self-assessment concisely in the response.
+on an external verifier; report this self-assessment concisely in the response.
 Only batch independent actions; include verify_evidence calls with explicit checks when
 they can verify a write in the same batch. Verification calls execute after other calls.
 Reuse observations and do not re-read data already returned. Verify
@@ -110,14 +115,83 @@ Do not copy or disclose cookies, credentials or other secrets in the feedback.""
 TOOLS = [
     {"type": "function", "function": {"name": "update_plan", "description": "State the user's concrete goal and work backwards to a few ordered mini-goals. Each mini-goal describes a necessary outcome and how to know it is achieved. Revise only for material changes, not routine status updates. Never include secrets.", "parameters": {"type": "object", "properties": {"goal": {"type": "string", "description": "User's desired outcome, deliverables and constraints"}, "mini_goals": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {"outcome": {"type": "string", "description": "Necessary intermediate outcome"}, "done_when": {"type": "string", "description": "Observable condition or evidence for this outcome"}}, "required": ["outcome", "done_when"], "additionalProperties": False}}}, "required": ["goal", "mini_goals"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "search_skill", "description": "Find and read task-specific guidance. For extracting, cleaning, joining or analyzing table data, request table_manipulate.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name, e.g. table_manipulate"}}, "required": ["name"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "search", "description": "Search the local catalog of available tools, Python APIs for execute, and skills by task or keywords, ranked with BM25. Returns matching descriptions, schemas or signatures, and how to invoke a skill. Does not search the web or task data.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or keywords, for example table rows or skill"}}, "required": ["query"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "execute", "description": "Run Python code in the task container to compose APIs discovered with search and calculate without returning intermediate data to the model. Available: inspect_html(**kwargs), inspect_document(**kwargs), verify_evidence(**kwargs), and table_rows(**kwargs). Use print for concise results. Code may modify the container, like run_shell; follow task restrictions. Bounded output and time; check errors and completeness.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute; print results"}}, "required": ["code"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "search", "description": "Search the local catalog of tools, Python APIs for execute and skills using BM25. Returns concise matches; call describe for signatures, result shapes and examples. Does not search the web or task data.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or keywords, for example table rows or skill"}}, "required": ["query"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "describe", "description": "Get exact input schema, Python signature, result shape and examples for a capability found by search. Set kind to disambiguate tool, python_api or skill; omit kind to see all matches.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "kind": {"type": "string", "enum": ["tool", "python_api", "skill"]}}, "required": ["name"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "execute", "description": "Run Python code inside the task container. Use pre-injected tools.inspect_html(...), tools.inspect_document(...), tools.verify_evidence(...), tools.table_rows(...), and tools.search_skill(name='table_manipulate'); do not import them. Call describe for signatures and examples. Use print for concise results. Code may modify the container, like run_shell; follow task restrictions. Bounded output and time; check errors and completeness.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute; print results"}}, "required": ["code"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_shell", "description": "Run a shell command inside the task container. Commands are independent; use absolute paths or cd explicitly.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "Shell command"}}, "required": ["command"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "view_image", "description": "View a PNG or JPEG file in the task container, including a saved GUI screenshot.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path to a PNG or JPEG file"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_document", "description": "Read bounded portions of PDF, XLSX, DOCX or text. PDF offset is a zero-based page; total_pages and next_page_offset reveal further pages. next_pages_preview gives the approximate first two sentences of later pages; if next_preview_offset is set, continue with preview_offset on the same page. Read relevant pages fully. For a long PDF page, follow next_char_offset on the same offset before next_page_offset. truncated=false only means that page is complete, not the whole PDF. XLSX offset is zero-based row, DOCX offset is paragraph, text offset is line. First request for XLSX lists sheets. Scanned PDFs require image inspection.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "char_offset": {"type": "integer"}, "preview_offset": {"type": "integer", "minimum": 0, "description": "Continue PDF page previews using next_preview_offset, keeping offset unchanged"}, "count": {"type": "integer"}, "sheet": {"type": "string"}, "data_only": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_html", "description": "Use first whenever you need to read, explore, or extract data from a static HTML web page or saved HTML file: page text, navigation links, forms, tables, or table rows. Fetch a URL directly or inspect an existing file; pass cookie_file for authenticated URLs without exposing the cookie. Default content gives readable text and links, continued with char_offset. To extract table data, use section=tables to find the zero-based table_index, then section=rows to preview or filter rows; set output_path to export all matching rows as JSON for local calculations. Use overview, headings, text, links, or forms for other page structures. offset/count paginate returned records, not website pages; follow page links separately and verify completeness. Static HTML only (no JavaScript), up to 2 MB; use another approach if insufficient or task instructions require it.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "path": {"type": "string"}, "cookie_file": {"type": "string"}, "section": {"type": "string", "enum": ["content", "overview", "headings", "text", "links", "forms", "tables", "rows"]}, "char_offset": {"type": "integer", "minimum": 0, "description": "Continue default content at next_char_offset"}, "table_index": {"type": "integer"}, "filter_text": {"type": "string", "description": "Case-insensitive substring filter for rows"}, "filter_column": {"type": "integer", "description": "Optional zero-based cell index to filter"}, "output_path": {"type": "string", "description": "Absolute path for new JSON file containing all matching rows; refuses overwrite"}, "offset": {"type": "integer", "minimum": 0}, "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Preview count only; export contains all matching rows"}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "verify_evidence", "description": "Run explicit read-only deterministic checks. file: existence/nonempty, optional format and JSON keys or CSV columns/row count. web: GET and check status and optional text. data: sum a numeric CSV column against expected_sum. A pass only verifies the specified condition, not task correctness.", "parameters": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["file", "web", "data"]}, "path": {"type": "string"}, "format": {"type": "string", "enum": ["json", "csv", "xlsx", "docx", "pdf"]}, "required_keys": {"type": "array", "items": {"type": "string"}}, "columns": {"type": "array", "items": {"type": "string"}}, "row_count": {"type": "integer"}, "url": {"type": "string"}, "cookie_file": {"type": "string"}, "expected_status": {"type": "integer"}, "contains": {"type": "string"}, "column": {"type": "string"}, "expected_sum": {"type": "string"}}, "required": ["kind"], "additionalProperties": False}}},
 ]
+
+
+def _catalog_entries() -> list[dict]:
+    """Capabilities and executable examples shared by search and describe."""
+    tool_examples = {
+        'update_plan': {'goal': 'Complete the task', 'mini_goals': [{'outcome': 'Verified result', 'done_when': 'Required output is checked'}]},
+        'search_skill': {'name': 'table_manipulate'}, 'search': {'query': 'table rows'},
+        'describe': {'name': 'table_rows', 'kind': 'python_api'},
+        'execute': {'code': 'print(1 + 1)'}, 'run_shell': {'command': 'pwd'},
+        'view_image': {'path': '/tmp/example.png'}, 'inspect_document': {'path': '/tmp/example.pdf'},
+        'inspect_html': {'path': '/tmp/example.html', 'section': 'tables'},
+        'verify_evidence': {'kind': 'file', 'path': '/tmp/example.txt'},
+    }
+    tool_results = {
+        'update_plan': 'JSON with recorded and mini_goal_count, or a validation error.',
+        'search_skill': 'Text guidance, or a skill-not-found error.',
+        'search': 'JSON with query, ranked results and note.',
+        'describe': 'JSON with name, matching detailed capability descriptions and note.',
+        'execute': 'exit_code, stdout and stderr from Python execution.',
+        'run_shell': 'exit_code, stdout and stderr from the task container.',
+        'view_image': 'Image content and status, or an error.',
+        'inspect_document': 'Document JSON with text, offsets and PDF page metadata.',
+        'inspect_html': 'HTML JSON with source, section, items or text, and continuation offsets.',
+        'verify_evidence': 'JSON with passed and checks for the requested conditions.',
+    }
+    catalog = []
+    for tool in TOOLS:
+        function = tool['function']
+        catalog.append({'kind': 'tool', 'name': function['name'], 'description': function['description'],
+                        'parameters': function['parameters'], 'result': tool_results[function['name']],
+                        'example': tool_examples[function['name']], 'usage': 'Call this as a tool, not as Python code.'})
+    common = {t['function']['name']: t['function'] for t in TOOLS}
+    examples = {
+        'inspect_html': "import tempfile\nwith tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:\n    f.write('<table><tr><td>A</td></tr></table>'); f.flush()\n    print(tools.inspect_html(path=f.name, section='tables')['total'])",
+        'inspect_document': "import tempfile\nwith tempfile.NamedTemporaryFile(mode='w', suffix='.txt') as f:\n    f.write('Hello'); f.flush()\n    print(tools.inspect_document(path=f.name)['text'])",
+        'verify_evidence': "import tempfile\nwith tempfile.NamedTemporaryFile(mode='w') as f:\n    f.write('data'); f.flush()\n    print(tools.verify_evidence(kind='file', path=f.name)['passed'])",
+        'table_rows': "import tempfile\nwith tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:\n    f.write('<table><tr><th>ID</th></tr><tr><td>001</td></tr></table>'); f.flush()\n    result = tools.table_rows(path=f.name, table_index=0)\n    print(result['items'][1]['cells'][0]['text'])",
+        'search_skill': "skill = tools.search_skill(name='table_manipulate')\nprint(skill[:200])",
+    }
+    results = {
+        'inspect_html': 'dict with section, total, items or text, and continuation offsets; table previews may be truncated.',
+        'inspect_document': 'dict with text and continuation offsets; PDF also includes total_pages and later page previews.',
+        'verify_evidence': 'dict with passed and checks; a pass verifies only the requested condition.',
+        'search_skill': 'string containing the skill guidance; raises ValueError for unknown names.',
+    }
+    for name in ('inspect_html', 'inspect_document', 'verify_evidence', 'search_skill'):
+        signature = "tools.search_skill(*, name: str) -> str" if name == 'search_skill' else 'tools.' + name + '(**kwargs)'
+        catalog.append({'kind': 'python_api', 'name': name, 'signature': signature,
+                        'description': common[name]['description'], 'parameters': common[name]['parameters'],
+                        'result': results[name], 'example': examples[name],
+                        'usage': 'tools is injected into execute; do not import it or this function.'})
+    catalog.extend([
+        {'kind': 'python_api', 'name': 'table_rows',
+         'signature': 'tools.table_rows(url=... or path=..., table_index=..., cookie_file=..., filter_text=..., filter_column=...)',
+         'description': 'Read all rows of one static HTML table page including headers and links; no website pagination. Bảng dữ liệu hàng.',
+         'parameters': {'type': 'object', 'properties': {'url': {'type': 'string'}, 'path': {'type': 'string'},
+                         'table_index': {'type': 'integer'}, 'cookie_file': {'type': 'string'},
+                         'filter_text': {'type': 'string'}, 'filter_column': {'type': 'integer'}},
+                        'required': ['table_index'], 'additionalProperties': False},
+         'constraints': 'Use exactly one of url and path. Do not pass section, output_path, offset or count. To save rows, use json.dump(result, file).',
+         'result': "dict with source, table_index, total and items; items includes the header row, each row has cells with text, header and links.",
+         'example': examples['table_rows'], 'usage': 'tools is injected into execute; do not import it or this function.'},
+        {'kind': 'skill', 'name': 'table_manipulate',
+         'description': 'Skill for extracting, cleaning, joining and analyzing tables with CSV and pandas. Kỹ năng xử lý bảng dữ liệu.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'table_manipulate'}},
+         'python_api': "tools.search_skill(name='table_manipulate')", 'example': examples['search_skill']},
+    ])
+    return catalog
 
 
 def _search_catalog(query: str) -> dict:
@@ -129,23 +203,7 @@ def _search_catalog(query: str) -> dict:
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise ValueError('query must be a nonempty string of at most 200 characters')
     tokens = set(tokenize(query))
-    catalog = []
-    for tool in TOOLS:
-        function = tool['function']
-        catalog.append({'kind': 'tool', 'name': function['name'], 'description': function['description'],
-                        'parameters': function['parameters']})
-    common = {t['function']['name']: t['function'] for t in TOOLS}
-    for name in ('inspect_html', 'inspect_document', 'verify_evidence'):
-        catalog.append({'kind': 'python_api', 'name': name, 'signature': name + '(**kwargs)',
-                        'description': common[name]['description'], 'parameters': common[name]['parameters']})
-    catalog.extend([
-        {'kind': 'python_api', 'name': 'table_rows',
-         'signature': 'table_rows(url=... or path=..., table_index=..., cookie_file=..., filter_text=..., filter_column=...)',
-         'description': 'Read all rows of one static HTML table page including headers and links; no website pagination. Bảng dữ liệu hàng.'},
-        {'kind': 'skill', 'name': 'table_manipulate',
-         'description': 'Skill for extracting, cleaning, joining and analyzing tables with CSV and pandas. Kỹ năng xử lý bảng dữ liệu.',
-         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'table_manipulate'}}},
-    ])
+    catalog = _catalog_entries()
     documents = [tokenize((entry['name'] + ' ') * 3 + entry.get('description', '') + ' ' +
                           entry.get('signature', '') + ' ' +
                           ' '.join(entry.get('parameters', {}).get('properties', {}))) for entry in catalog]
@@ -165,8 +223,19 @@ def _search_catalog(query: str) -> dict:
         if score:
             ranked.append((score, entry))
     ranked.sort(key=lambda item: -item[0])
-    return {'query': query, 'results': [entry for _, entry in ranked[:12]],
-            'note': 'Local BM25 keyword ranking only; skill contents require search_skill; Python APIs run in execute.'}
+    return {'query': query, 'results': [{k: v for k, v in entry.items() if k in ('kind', 'name', 'description', 'read_with')} for _, entry in ranked[:12]],
+            'note': 'Local BM25 keyword ranking only. Call describe with name and kind for the exact API and examples.'}
+
+
+def _describe_catalog(name: str, kind: str | None = None) -> dict:
+    if not isinstance(name, str) or not name.strip() or len(name) > 100:
+        raise ValueError('name must be a nonempty string of at most 100 characters')
+    if kind not in (None, 'tool', 'python_api', 'skill'):
+        raise ValueError('kind must be tool, python_api or skill')
+    name = name.removeprefix('tools.')
+    matches = [entry for entry in _catalog_entries() if entry['name'] == name and (kind is None or entry['kind'] == kind)]
+    return {'name': name, 'matches': matches,
+            'note': 'No matching capability; use search to discover names.' if not matches else 'Python API examples run inside execute.'}
 
 MAX_STEPS = 60
 MAX_SECONDS = 540
@@ -177,6 +246,7 @@ RECENT_TOOL_EXCHANGES = 5
 COMPACT_TOOL_CHARS = 4000
 COMPACT_ERROR_CHARS = 8000
 MAX_PARALLEL_READS = 4
+VERIFIER_ENABLED = False
 VERIFICATION_INTERVAL_BATCHES = 2
 LLM_REQUEST_INTERVAL = 8.0
 LLM_RATE_LIMIT_RETRIES = 0
@@ -351,6 +421,18 @@ class TeamAgent(BaseAgent):
 
     async def setup(self, environment) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self._restore_attempts()
+
+    def _restore_attempts(self) -> None:
+        snapshots = _ATTEMPT_TRAJECTORIES.get(str(self.logs_dir.absolute()), {})
+        if not snapshots:
+            return
+        attempts_dir = self.logs_dir / "attempts"
+        attempts_dir.mkdir(parents=True, exist_ok=True)
+        for name, snapshot in snapshots.items():
+            temporary = attempts_dir / f".{name}.tmp"
+            temporary.write_text(snapshot, encoding="utf-8")
+            temporary.replace(attempts_dir / f"{name}.json")
 
     def _redact_credentials(self, value):
         if isinstance(value, str):
@@ -405,14 +487,9 @@ class TeamAgent(BaseAgent):
             payload = payload.replace(secret, "[REDACTED]")
         attempt_id = getattr(self, "_attempt_id", None)
         if attempt_id is not None:
-            snapshots = _ATTEMPT_TRAJECTORIES.setdefault(str(self.logs_dir), {})
+            snapshots = _ATTEMPT_TRAJECTORIES.setdefault(str(self.logs_dir.absolute()), {})
             snapshots[attempt_id] = payload
-            attempts_dir = self.logs_dir / "attempts"
-            attempts_dir.mkdir(parents=True, exist_ok=True)
-            for name, snapshot in snapshots.items():
-                temporary_attempt = attempts_dir / f".{name}.tmp"
-                temporary_attempt.write_text(snapshot, encoding="utf-8")
-                temporary_attempt.replace(attempts_dir / f"{name}.json")
+            self._restore_attempts()
         path = self.logs_dir / "trajectory.json"
         temporary = self.logs_dir / "trajectory.tmp"
         temporary.write_text(payload, encoding="utf-8")
@@ -456,6 +533,10 @@ class TeamAgent(BaseAgent):
                 if set(args) != {"query"}:
                     raise ValueError("provide only query")
                 return json.dumps(_search_catalog(args['query']), ensure_ascii=False), None
+            if name == "describe":
+                if set(args) - {"name", "kind"} or "name" not in args:
+                    raise ValueError("provide name and optional kind")
+                return json.dumps(_describe_catalog(args['name'], args.get('kind')), ensure_ascii=False), None
             if name in ("execute", "execute_code"):
                 code = args.get("code")
                 if set(args) != {"code"} or not isinstance(code, str) or not code.strip() or len(code) > 12000:
@@ -463,10 +544,12 @@ class TeamAgent(BaseAgent):
                 identity = uuid.uuid4().hex
                 helper = f"/tmp/team_agent_task_tools_{identity}.py"
                 runner = f"/tmp/team_agent_code_mode_{identity}.py"
+                skill = f"/tmp/team_agent_skill_{identity}.md"
                 await environment.upload_file(Path(__file__).with_name("task_tools.py"), helper)
                 await environment.upload_file(Path(__file__).with_name("code_mode.py"), runner)
+                await environment.upload_file(Path(__file__).with_name("skills") / "table_manipulate" / "SKILL.md", skill)
                 payload = base64.urlsafe_b64encode(code.encode('utf-8')).decode('ascii')
-                result = await environment.exec(f"python3 {runner} {helper} {payload}", timeout_sec=max(1, min(60, int(remaining))))
+                result = await environment.exec(f"python3 {runner} {helper} {skill} {payload}", timeout_sec=max(1, min(60, int(remaining))))
                 return f"exit_code: {result.return_code}\nstdout:\n{_clip(self._redact_credentials(result.stdout))}\nstderr:\n{_clip(self._redact_credentials(result.stderr))}", None
             if name in ("inspect_document", "inspect_html", "verify_evidence"):
                 payload = base64.urlsafe_b64encode(json.dumps({"operation": name, "args": args}, ensure_ascii=False).encode()).decode()
@@ -503,7 +586,7 @@ class TeamAgent(BaseAgent):
         self._trajectory_model = model
         if not connection.resolved_base_url or not secret or not model:
             raise ValueError("Missing model connection; check .env.team and track2 configuration")
-        self._attempt_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex[:8]}"
+        self._attempt_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex}"
         # Keep request pacing local to this agent; leave trial retries to track2.
         client = AsyncOpenAI(base_url=connection.resolved_base_url, api_key=secret, timeout=90, max_retries=0)
         coordinator = _RequestCoordinator()
@@ -553,6 +636,13 @@ class TeamAgent(BaseAgent):
                                        "completion_tokens": response.usage.completion_tokens,
                                        "total_tokens": getattr(response.usage, "total_tokens", None)}
                 record["response_id"] = response.id
+                # Preserve all fields supplied to the SDK, including provider-specific
+                # fields and null content, for diagnosis; never send this snapshot back
+                # as model context. _save redacts known credentials before writing.
+                if callable(getattr(response, "model_dump", None)):
+                    record["gateway_response"] = response.model_dump(mode="json", exclude_unset=True)
+                if response.choices:
+                    record["finish_reason"] = getattr(response.choices[0], "finish_reason", None)
                 record["content"] = response.choices[0].message.content if response.choices else None
                 if "tool_calls" in record and response.choices:
                     calls = getattr(response.choices[0].message, "tool_calls", None) or []
@@ -629,7 +719,7 @@ class TeamAgent(BaseAgent):
                     if self._plan is None:
                         return False
                     name = call.function.name
-                    if name in ("inspect_document", "view_image", "verify_evidence", "search_skill", "search"):
+                    if name in ("inspect_document", "view_image", "verify_evidence", "search_skill", "search", "describe"):
                         return True
                     if name == "inspect_html":
                         try:
@@ -683,6 +773,8 @@ class TeamAgent(BaseAgent):
                         {"type": "text", "text": "Image returned by view_image:"},
                         {"type": "image_url", "image_url": {"url": image}},
                     ]})
+                if not VERIFIER_ENABLED:
+                    continue
                 pending_verification_batches += 1
                 pending_verification_steps.append(step_index + 1)
                 pending_verification_tools += len(outcomes)
