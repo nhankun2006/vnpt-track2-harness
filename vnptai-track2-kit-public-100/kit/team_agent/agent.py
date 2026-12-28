@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
 import json
 import math
 import mimetypes
@@ -41,6 +42,11 @@ names, not as shell commands: `search_skill` reads a named skill and returns its
 inspect_document, verify_evidence and table_rows in one call; print concise results.
 Use table_rows to process all rows of one static HTML page in memory. Follow website
 pagination and task restrictions, and verify extracted data before calculating.
+For PDFs, read every relevant page using total_pages and next_page_offset from
+inspect_document. truncated=false only means the current page was not cut short;
+if next_char_offset is present, finish that page before moving to the next one.
+Use next_pages_preview to identify relevant later pages, and continue a limited preview
+list with next_preview_offset as preview_offset. Previews do not replace full pages.
 The harness handles any file transfers needed for these tools; upload_file and
 download_file are internal APIs, not tools you can call. Task services may be simulated.
 First understand the user's concrete goal, required deliverables and constraints. Work
@@ -94,8 +100,8 @@ this exact actionable instruction in feedback: call the search_skill tool with
 {"name":"table_manipulate"} before further table processing. This is a tool call,
 not a shell command; use the exact spelling. A failed call is not a successful read.
 do not recommend reading it again if it has already been read successfully. The
-skill suggests inspecting and exporting tables, converting data to CSV, and using pandas
-when appropriate. Do not insist on this workflow when task restrictions prohibit it.
+skill suggests inspecting and exporting tables, then processing JSON directly or using
+pandas when appropriate. Do not insist on a workflow that task restrictions prohibit.
 When static HTML needs reading or table extraction, recommend inspect_html first;
 its rows export can supply local scripts for calculations. Suggest another approach
 when static inspection is insufficient or task restrictions require it.
@@ -104,25 +110,25 @@ Do not copy or disclose cookies, credentials or other secrets in the feedback.""
 TOOLS = [
     {"type": "function", "function": {"name": "update_plan", "description": "State the user's concrete goal and work backwards to a few ordered mini-goals. Each mini-goal describes a necessary outcome and how to know it is achieved. Revise only for material changes, not routine status updates. Never include secrets.", "parameters": {"type": "object", "properties": {"goal": {"type": "string", "description": "User's desired outcome, deliverables and constraints"}, "mini_goals": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {"outcome": {"type": "string", "description": "Necessary intermediate outcome"}, "done_when": {"type": "string", "description": "Observable condition or evidence for this outcome"}}, "required": ["outcome", "done_when"], "additionalProperties": False}}}, "required": ["goal", "mini_goals"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "search_skill", "description": "Find and read task-specific guidance. For extracting, cleaning, joining or analyzing table data, request table_manipulate.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name, e.g. table_manipulate"}}, "required": ["name"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "search", "description": "Search the local catalog of available tools, Python APIs for execute, and skills by task or keyword. Returns matching descriptions, schemas or signatures, and how to invoke a skill. Does not search the web or task data.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or keywords, for example table rows or skill"}}, "required": ["query"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "search", "description": "Search the local catalog of available tools, Python APIs for execute, and skills by task or keywords, ranked with BM25. Returns matching descriptions, schemas or signatures, and how to invoke a skill. Does not search the web or task data.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "Task or keywords, for example table rows or skill"}}, "required": ["query"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "execute", "description": "Run Python code in the task container to compose APIs discovered with search and calculate without returning intermediate data to the model. Available: inspect_html(**kwargs), inspect_document(**kwargs), verify_evidence(**kwargs), and table_rows(**kwargs). Use print for concise results. Code may modify the container, like run_shell; follow task restrictions. Bounded output and time; check errors and completeness.", "parameters": {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to execute; print results"}}, "required": ["code"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_shell", "description": "Run a shell command inside the task container. Commands are independent; use absolute paths or cd explicitly.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "Shell command"}}, "required": ["command"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "view_image", "description": "View a PNG or JPEG file in the task container, including a saved GUI screenshot.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path to a PNG or JPEG file"}}, "required": ["path"], "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "inspect_document", "description": "Read bounded portions of PDF, XLSX, DOCX or text. PDF offset is zero-based page; XLSX offset is zero-based row, DOCX offset is paragraph, text offset is line. Use next_char_offset for truncated text. First request for XLSX lists sheets. Scanned PDFs require image inspection.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "char_offset": {"type": "integer"}, "count": {"type": "integer"}, "sheet": {"type": "string"}, "data_only": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "inspect_document", "description": "Read bounded portions of PDF, XLSX, DOCX or text. PDF offset is a zero-based page; total_pages and next_page_offset reveal further pages. next_pages_preview gives the approximate first two sentences of later pages; if next_preview_offset is set, continue with preview_offset on the same page. Read relevant pages fully. For a long PDF page, follow next_char_offset on the same offset before next_page_offset. truncated=false only means that page is complete, not the whole PDF. XLSX offset is zero-based row, DOCX offset is paragraph, text offset is line. First request for XLSX lists sheets. Scanned PDFs require image inspection.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "char_offset": {"type": "integer"}, "preview_offset": {"type": "integer", "minimum": 0, "description": "Continue PDF page previews using next_preview_offset, keeping offset unchanged"}, "count": {"type": "integer"}, "sheet": {"type": "string"}, "data_only": {"type": "boolean"}}, "required": ["path"], "additionalProperties": False}}},
     {"type": "function", "function": {"name": "inspect_html", "description": "Use first whenever you need to read, explore, or extract data from a static HTML web page or saved HTML file: page text, navigation links, forms, tables, or table rows. Fetch a URL directly or inspect an existing file; pass cookie_file for authenticated URLs without exposing the cookie. Default content gives readable text and links, continued with char_offset. To extract table data, use section=tables to find the zero-based table_index, then section=rows to preview or filter rows; set output_path to export all matching rows as JSON for local calculations. Use overview, headings, text, links, or forms for other page structures. offset/count paginate returned records, not website pages; follow page links separately and verify completeness. Static HTML only (no JavaScript), up to 2 MB; use another approach if insufficient or task instructions require it.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "path": {"type": "string"}, "cookie_file": {"type": "string"}, "section": {"type": "string", "enum": ["content", "overview", "headings", "text", "links", "forms", "tables", "rows"]}, "char_offset": {"type": "integer", "minimum": 0, "description": "Continue default content at next_char_offset"}, "table_index": {"type": "integer"}, "filter_text": {"type": "string", "description": "Case-insensitive substring filter for rows"}, "filter_column": {"type": "integer", "description": "Optional zero-based cell index to filter"}, "output_path": {"type": "string", "description": "Absolute path for new JSON file containing all matching rows; refuses overwrite"}, "offset": {"type": "integer", "minimum": 0}, "count": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Preview count only; export contains all matching rows"}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "verify_evidence", "description": "Run explicit read-only deterministic checks. file: existence/nonempty, optional format and JSON keys or CSV columns/row count. web: GET and check status and optional text. data: sum a numeric CSV column against expected_sum. A pass only verifies the specified condition, not task correctness.", "parameters": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["file", "web", "data"]}, "path": {"type": "string"}, "format": {"type": "string", "enum": ["json", "csv", "xlsx", "docx", "pdf"]}, "required_keys": {"type": "array", "items": {"type": "string"}}, "columns": {"type": "array", "items": {"type": "string"}}, "row_count": {"type": "integer"}, "url": {"type": "string"}, "cookie_file": {"type": "string"}, "expected_status": {"type": "integer"}, "contains": {"type": "string"}, "column": {"type": "string"}, "expected_sum": {"type": "string"}}, "required": ["kind"], "additionalProperties": False}}},
 ]
 
 
 def _search_catalog(query: str) -> dict:
-    """Search the local catalog, not task data or the web."""
-    def normalize(value):
-        return ''.join(c for c in unicodedata.normalize('NFKD', value.casefold()) if not unicodedata.combining(c))
+    """Rank local catalog entries with BM25 over normalized keyword tokens."""
+    def tokenize(value):
+        normalized = ''.join(c for c in unicodedata.normalize('NFKD', value.casefold()) if not unicodedata.combining(c))
+        return re.findall(r'[a-z0-9]+', normalized.replace('đ', 'd'))
 
     if not isinstance(query, str) or not query.strip() or len(query) > 200:
         raise ValueError('query must be a nonempty string of at most 200 characters')
-    tokens = re.findall(r'[\w]+', normalize(query.replace('_', ' ')))
-    tokens = [token for token in tokens if len(token) > 1]
+    tokens = set(tokenize(query))
     catalog = []
     for tool in TOOLS:
         function = tool['function']
@@ -140,17 +146,27 @@ def _search_catalog(query: str) -> dict:
          'description': 'Skill for extracting, cleaning, joining and analyzing tables with CSV and pandas. Kỹ năng xử lý bảng dữ liệu.',
          'read_with': {'tool': 'search_skill', 'arguments': {'name': 'table_manipulate'}}},
     ])
+    documents = [tokenize((entry['name'] + ' ') * 3 + entry.get('description', '') + ' ' +
+                          entry.get('signature', '') + ' ' +
+                          ' '.join(entry.get('parameters', {}).get('properties', {}))) for entry in catalog]
+    counts = [Counter(document) for document in documents]
+    average_length = sum(map(len, documents)) / len(documents)
+    frequencies = Counter(token for document in counts for token in document)
+    k1, b = 1.2, 0.75
     ranked = []
-    for entry in catalog:
-        searchable = normalize(json.dumps(entry, ensure_ascii=False).replace('_', ' '))
-        name = normalize(entry['name'].replace('_', ' '))
-        score = sum((1 if token in searchable else 0) + (2 if token in name else 0)
-                    for token in set(tokens))
+    for entry, document, counts_for_entry in zip(catalog, documents, counts):
+        score = 0.0
+        for token in tokens:
+            frequency = counts_for_entry[token]
+            if frequency:
+                document_frequency = frequencies[token]
+                inverse_frequency = math.log(1 + (len(documents) - document_frequency + 0.5) / (document_frequency + 0.5))
+                score += inverse_frequency * frequency * (k1 + 1) / (frequency + k1 * (1 - b + b * len(document) / average_length))
         if score:
             ranked.append((score, entry))
     ranked.sort(key=lambda item: -item[0])
     return {'query': query, 'results': [entry for _, entry in ranked[:12]],
-            'note': 'Local keyword search only; skill contents require search_skill; Python APIs run in execute.'}
+            'note': 'Local BM25 keyword ranking only; skill contents require search_skill; Python APIs run in execute.'}
 
 MAX_STEPS = 60
 MAX_SECONDS = 540

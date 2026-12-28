@@ -5,10 +5,10 @@ thực thi của Cloudflare Code Mode. Đây là implementation Python cục b�
 không sử dụng Cloudflare Workers, không có cùng sandbox hay toàn bộ tính năng của Cloudflare.
 Các tool khác của harness vẫn được cung cấp riêng.
 
-`search` tìm theo từ khóa trong danh mục cục bộ gồm các tool của harness, các Python
+`search` dùng BM25 để xếp hạng từ khóa trong danh mục cục bộ gồm các tool của harness, các Python
 API được `execute` cung cấp và metadata của skill. Ví dụ `{"query":"table skill"}`
 có thể trả skill `table_manipulate` với chỉ dẫn gọi `search_skill` để đọc nội dung;
-`{"query":"table rows"}` có thể trả chữ ký `table_rows`. Đây là tìm kiếm từ khóa,
+`{"query":"table rows"}` có thể trả chữ ký `table_rows`. BM25 là tìm kiếm từ khóa,
 không phải tìm kiếm web, không tìm dữ liệu trong task hay tự đọc nội dung skill. Khi
 không có kết quả, thử tên tool hoặc từ khóa khác.
 

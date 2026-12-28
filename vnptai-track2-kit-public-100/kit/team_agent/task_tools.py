@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import csv
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -18,6 +19,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 LIMIT = 6000
+PDF_PREVIEW_BATCH = 30
+PDF_PREVIEW_TEXT_LIMIT = 2500
+PDF_RESPONSE_LIMIT = 14000
 
 
 def bounded(text, args):
@@ -26,6 +30,19 @@ def bounded(text, args):
         raise ValueError('char_offset must be nonnegative')
     end = min(start + LIMIT, len(text))
     return {'text': text[start:end], 'truncated': end < len(text), 'next_char_offset': end if end < len(text) else None}
+
+
+def _pdf_page_preview(text):
+    """Approximate the first two sentences; keep numbered headings together."""
+    normalized = re.sub(r'\s+', ' ', text).strip()
+    parts = re.split(r'(?<=[.!?])\s+', normalized) if normalized else []
+    if len(parts) > 1 and re.fullmatch(r'(?:Điều|Article|Section|Mục)\s+\d+[.?!]', parts[0], re.IGNORECASE):
+        parts[:2] = [parts[0] + ' ' + parts[1]]
+    preview = ' '.join(parts[:2])
+    result = {'text': preview[:PDF_PREVIEW_TEXT_LIMIT], 'truncated': len(preview) > PDF_PREVIEW_TEXT_LIMIT}
+    if not normalized:
+        result['warning'] = 'No text extracted; inspect the page image if relevant.'
+    return result
 
 
 def inspect_document(args):
@@ -37,11 +54,48 @@ def inspect_document(args):
     suffix = path.suffix.lower()
     if suffix == '.pdf':
         # PDF offsets refer to zero-based pages, with a maximum of one page per request.
+        info = subprocess.run(['pdfinfo', str(path)], capture_output=True, text=True, timeout=30,
+                              env={**os.environ, 'LC_ALL': 'C'})
+        if info.returncode:
+            raise ValueError(f'Could not inspect PDF metadata: {info.stderr[:400]}')
+        match = re.search(r'^Pages:\s*(\d+)\s*$', info.stdout, re.MULTILINE)
+        if not match or int(match.group(1)) < 1:
+            raise ValueError('Could not determine PDF page count from pdfinfo')
+        total_pages = int(match.group(1))
+        if offset >= total_pages:
+            raise ValueError(f'PDF page offset {offset} is out of range; total_pages={total_pages}')
         result = subprocess.run(['pdftotext', '-f', str(offset + 1), '-l', str(offset + 1), '-layout', str(path), '-'], capture_output=True, text=True, timeout=30)
         if result.returncode:
             raise ValueError(result.stderr[:500])
         text = result.stdout
-        return {'unit': 'page', 'offset': offset, **bounded(text, args)}
+        page = {'unit': 'page', 'offset': offset, 'total_pages': total_pages,
+                'next_page_offset': offset + 1 if offset + 1 < total_pages else None,
+                **bounded(text, args),
+                'next_pages_preview': [], 'next_preview_offset': None,
+                'note': 'truncated and next_char_offset refer only to this page. Previews approximate the first two sentences of later pages; use next_preview_offset to continue a limited preview list. Read relevant pages in full. Scan/image PDFs require visual inspection.'}
+        if not text.strip('\x0c \t\r\n'):
+            page['warning'] = 'No text extracted from this page; inspect a rendered image for scanned or image-only content.'
+        preview_start = int(args.get('preview_offset', offset + 1))
+        if not offset + 1 <= preview_start <= total_pages:
+            raise ValueError('preview_offset must refer to a later page or total_pages')
+        if preview_start < total_pages:
+            preview_end = min(total_pages, preview_start + PDF_PREVIEW_BATCH)
+            previews = subprocess.run(['pdftotext', '-f', str(preview_start + 1), '-l', str(preview_end), '-layout', str(path), '-'], capture_output=True, text=True, timeout=30)
+            if previews.returncode:
+                raise ValueError(f'Could not extract PDF page previews: {previews.stderr[:400]}')
+            chunks = previews.stdout.split('\x0c')
+            if len(chunks) < preview_end - preview_start:
+                raise ValueError('Could not separate PDF page previews')
+            for index, chunk in enumerate(chunks[:preview_end - preview_start], preview_start):
+                page['next_pages_preview'].append({'offset': index, **_pdf_page_preview(chunk)})
+                if len(json.dumps(page, ensure_ascii=False)) > PDF_RESPONSE_LIMIT:
+                    page['next_pages_preview'].pop()
+                    page['next_preview_offset'] = index
+                    break
+            else:
+                if preview_end < total_pages:
+                    page['next_preview_offset'] = preview_end
+        return page
     if suffix in ('.xlsx', '.xlsm'):
         ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
               'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',

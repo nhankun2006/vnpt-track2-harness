@@ -20,13 +20,13 @@ source, authentication, interaction, and output restrictions; never use hidden a
    `table_rows(**kwargs)` in one Python execution. `table_rows` returns all rows of
    one static page as a dictionary with `items`; each row has `cells` with `text` and
    `links`. It includes header rows and does not fetch other website pages.
-3. Convert the exported rows to CSV with a local script, preserving source headers,
-   identifiers as strings, Unicode, and the information needed for joins. The export is
-   structured JSON: inspect its shape and the cells' text and links before conversion.
+3. Process the exported JSON directly, convert it to a pandas DataFrame, or export CSV
+   when useful. Preserve source headers, identifiers as strings, Unicode, and the
+   information needed for joins. Inspect the JSON shape and the cells' text and links.
    Handle header rows and duplicate column names explicitly. Keep raw exports for audit.
    Confirm row counts, pagination, spans, missing cells, and any truncation before relying
    on the data; a preview or a filtered export is not necessarily the whole dataset.
-4. Use pandas to read and process the CSV when available. Check availability first;
+4. Use pandas to process the rows when appropriate and available. Check availability first;
    install it only if task rules, network access and environment permit. Otherwise use
    Python's standard `csv` module. Parse dates explicitly; preserve IDs and leading
    zeroes. Normalize locale-specific currency carefully and use integer minor units or
