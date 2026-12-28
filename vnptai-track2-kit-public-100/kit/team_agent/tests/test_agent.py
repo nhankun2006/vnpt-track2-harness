@@ -80,12 +80,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_advisor_trigger(steps, table_reviewed=False), 'table_discovery')
         self.assertIsNone(_advisor_trigger(steps, table_reviewed=True))
         self.assertEqual(_advisor_trigger([{'tool_calls': [call('inspect_document', {'path': '/app/data.csv'})]}], table_reviewed=False), 'table_discovery')
-        self.assertEqual(_advisor_trigger([{'tool_calls': [call('execute', {'code': "rows = tools.table_rows(path='x', table_index=0)"})]}], table_reviewed=False), 'table_discovery')
+        self.assertEqual(_advisor_trigger([{'tool_calls': [call('execute', {'code': "rows = json.load(f)"})]}], table_reviewed=False), 'table_discovery')
         steps.insert(0, {'tool_calls': [call('search', {'query': 'table'}, '{"results": []}')]})
         self.assertEqual(_advisor_trigger(steps, table_reviewed=False), 'table_discovery')
         steps[0]['tool_calls'][0]['result'] = '{"results": [{"name": "inspect_document"}]}'
         self.assertEqual(_advisor_trigger(steps, table_reviewed=False), 'table_discovery')
-        steps[0]['tool_calls'][0]['result'] = '{"results": [{"name": "table_rows"}]}'
+        steps[0]['tool_calls'][0]['result'] = '{"results": [{"name": "table_manipulate"}]}'
+        self.assertEqual(_advisor_trigger(steps, table_reviewed=False), 'table_discovery')
+        steps.insert(0, {'tool_calls': [call('search_skill', {'name': 'table_manipulate'}, 'exit_code: 1\nerror')]})
+        self.assertEqual(_advisor_trigger(steps, table_reviewed=False), 'table_discovery')
+        steps[0]['tool_calls'][0]['result'] = 'exit_code: 0\nstdout:\nSkill guidance\nstderr:\n'
         self.assertIsNone(_advisor_trigger(steps, table_reviewed=False))
 
     async def test_advisor_is_non_gating_and_reviews_original_task(self):
@@ -118,6 +122,42 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             advisor_step = next(s for s in data['steps'] if s.get('extra', {}).get('kind') == 'advisor')
             self.assertEqual(advisor_step['extra']['trigger'], 'tool_error')
             self.assertEqual(data['steps'][-1]['message'], 'Done')
+
+    async def test_advisor_reads_skill_and_shares_guidance_with_actor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = TeamAgent(logs_dir=Path(folder))
+            actor_call = SimpleNamespace(id='actor', function=SimpleNamespace(name='run_shell', arguments='{"command":"bad"}'))
+            actor_message = SimpleNamespace(content=None, tool_calls=[actor_call], model_dump=lambda **_: {
+                'role': 'assistant', 'tool_calls': [{'id': 'actor', 'type': 'function', 'function':
+                    {'name': 'run_shell', 'arguments': '{"command":"bad"}'}}]})
+            actor = SimpleNamespace(id='actor', choices=[SimpleNamespace(message=actor_message, finish_reason='tool_calls')], usage=None)
+            skill_call = SimpleNamespace(id='skill', function=SimpleNamespace(name='search_skill', arguments='{"name":"table_manipulate"}'))
+            skill_message = SimpleNamespace(content=None, tool_calls=[skill_call], model_dump=lambda **_: {
+                'role': 'assistant', 'tool_calls': [{'id': 'skill', 'type': 'function', 'function':
+                    {'name': 'search_skill', 'arguments': '{"name":"table_manipulate"}'}}]})
+            skill_response = SimpleNamespace(id='advisor-skill', choices=[SimpleNamespace(message=skill_message, finish_reason='tool_calls')], usage=None)
+            advice = SimpleNamespace(id='advisor', choices=[SimpleNamespace(message=SimpleNamespace(content='Compute related answers in one batch.'), finish_reason='stop')], usage=None)
+            done = SimpleNamespace(content='Done', tool_calls=None, model_dump=lambda **_: {'role': 'assistant', 'content': 'Done'})
+            final = SimpleNamespace(id='final', choices=[SimpleNamespace(message=done, finish_reason='stop')], usage=None)
+            create = AsyncMock(side_effect=[plan_response(), actor, skill_response, advice, final])
+            client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+            env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(side_effect=[
+                ExecResult(stdout='', stderr='error', return_code=1),
+                ExecResult(stdout='Skill guidance: batch shared sources', stderr='', return_code=0)]))
+            connection = SimpleNamespace(api_key='secret', model_id='model', resolved_base_url='https://example.com')
+            with patch.object(TeamAgent, 'model_connection', new_callable=lambda: property(lambda _: connection)), patch('team_agent.agent.AsyncOpenAI', return_value=client), patch('team_agent.agent.VERIFIER_ENABLED', False), patch('team_agent.agent.ADVISOR_ENABLED', True):
+                await agent.setup(env)
+                await agent.run('Analyze related tables', env, AgentContext())
+            advisor_request = create.await_args_list[2].kwargs
+            self.assertEqual(advisor_request['tools'][0]['function']['name'], 'search_skill')
+            self.assertFalse(json.loads(advisor_request['messages'][1]['content'])['skill_read'])
+            follow_up = create.await_args_list[3].kwargs['messages']
+            self.assertTrue(any(m.get('role') == 'tool' and 'batch shared sources' in m['content'] for m in follow_up))
+            actor_context = create.await_args_list[4].kwargs['messages']
+            self.assertTrue(any('Skill guidance: batch shared sources' in str(m.get('content')) for m in actor_context))
+            self.assertTrue(any('Compute related answers in one batch.' in str(m.get('content')) for m in actor_context))
+            step = next(s for s in read_trajectory(folder)['steps'] if s.get('advisor'))
+            self.assertEqual(step['advisor']['skill_reads'][0]['name'], 'search_skill')
 
     async def test_advisor_429_does_not_stop_agent(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -704,7 +744,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             skill = next(item for item in entries if item['kind'] == 'skill' and item['name'] == 'table_manipulate')
             self.assertEqual(skill['read_with'], {'tool': 'search_skill', 'arguments': {'name': 'table_manipulate'}})
             result, _ = await agent._tool('search', json.dumps({'query': 'table rows'}), env, 10)
-            self.assertEqual(json.loads(result)['results'][0]['name'], 'table_rows')
+            self.assertTrue(any(item['name'] == 'inspect_html' for item in json.loads(result)['results']))
             result, _ = await agent._tool('search', json.dumps({'query': 'bảng dữ liệu'}), env, 10)
             self.assertTrue(any(item['kind'] == 'skill' and item['name'] == 'table_manipulate' for item in json.loads(result)['results']))
             result, _ = await agent._tool('search', json.dumps({'query': 'pdf'}), env, 10)
@@ -718,17 +758,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
             env = SimpleNamespace()
-            text, _ = await agent._tool('describe', json.dumps({'name': 'tools.table_rows', 'kind': 'python_api'}), env, 10)
+            text, _ = await agent._tool('describe', json.dumps({'name': 'tools.inspect_html', 'kind': 'python_api'}), env, 10)
             entry = json.loads(text)['matches'][0]
-            self.assertIn('tools.table_rows', entry['signature'])
-            self.assertIn('output_path', entry['constraints'])
-            self.assertIn('items', entry['result'])
-            self.assertIn('tools.table_rows(', entry['example'])
+            self.assertIn('tools.inspect_html', entry['signature'])
+            self.assertIn('tools.inspect_html(', entry['example'])
             text, _ = await agent._tool('describe', json.dumps({'name': 'inspect_html'}), env, 10)
             self.assertEqual({item['kind'] for item in json.loads(text)['matches']}, {'tool', 'python_api'})
             text, _ = await agent._tool('describe', json.dumps({'name': 'missing'}), env, 10)
             self.assertEqual(json.loads(text)['matches'], [])
-            text, _ = await agent._tool('describe', json.dumps({'name': 'table_rows', 'kind': 'unknown'}), env, 10)
+            text, _ = await agent._tool('describe', json.dumps({'name': 'inspect_html', 'kind': 'unknown'}), env, 10)
             self.assertIn('Invalid tool arguments', text)
 
     async def test_inspect_html_dispatches_helper(self):

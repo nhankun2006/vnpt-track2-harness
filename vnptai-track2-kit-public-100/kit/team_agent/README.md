@@ -26,9 +26,9 @@ Advisor LLM độc lập được bật để đưa gợi ý, không quyết đ�
 Advisor nhận task gốc và kết quả tool gần đây, không lấy plan/goal do agent lập làm đề bài.
 Nó chạy khi tool báo lỗi, `verify_evidence` báo check không đạt, hai lượt liên tiếp gọi
 cùng tool với cùng tham số, hoặc agent bắt đầu xử lý bảng/CSV/XLSX/JSON mà chưa tìm
-thành công capability bảng qua `search`/`describe`/`search_skill`. Advisor được
-hướng dẫn nhận diện bài xử lý nhiều record trong task và gợi ý tìm capability phù hợp;
-prompt chứa tóm tắt `search`, `describe`, `execute`, `table_rows` và `search_skill`.
+đọc skill xử lý bảng thành công. Advisor xác định điểm nghẽn, có thể tự gọi
+`search_skill` và chuyển nội dung skill cùng gợi ý vào hội thoại agent. Với các câu hỏi
+dùng chung dữ liệu, advisor hướng dẫn gom tính toán vào một lượt `execute` khi phù hợp.
 Mỗi attempt tối đa 2 request advisor, cách nhau ít nhất 3 lượt agent; nếu không còn
 đủ thời gian thì bỏ qua. Response rỗng hoặc `NO_ADVICE` không được chuyển lại agent;
 429 và lỗi advisor được ghi log rồi agent tiếp tục, không kích hoạt retry trial. Với 429
@@ -46,7 +46,7 @@ Tool `verify_evidence` cung cấp ba loại check đọc-only: `file` kiểm tra
 
 Tool `inspect_html` đọc HTML tĩnh có cấu trúc và giới hạn output; xem [hướng dẫn](../../../docs/HTML_TOOL.md).
 
-Code mode có `search` dùng BM25 để tìm tool, Python API và skill; `describe` trả schema, kiểu kết quả và ví dụ cho capability tìm được. `execute` chạy Python trong container task và inject namespace `tools` gồm `inspect_html`, `inspect_document`, `verify_evidence`, `table_rows` và `search_skill`. Dữ liệu trung gian ở lại trong tiến trình Python; chỉ stdout/stderr giới hạn được đưa về model. `table_rows` lấy toàn bộ dòng của một trang HTML tĩnh, gồm header, không tự phân trang web. Code có quyền như `run_shell` trong môi trường task, không phải sandbox bổ sung. Xem [CODE_MODE.md](../../../docs/CODE_MODE.md) để biết API, ví dụ và giới hạn.
+Code mode có `search` dùng BM25 để tìm tool, Python API và skill; `describe` trả schema, kiểu kết quả và ví dụ cho capability tìm được. `execute` chạy Python trong container task và inject namespace `tools` gồm `inspect_html`, `inspect_document`, `verify_evidence` và `search_skill`. Dữ liệu trung gian ở lại trong tiến trình Python; chỉ stdout/stderr giới hạn được đưa về model. Có thể export các dòng qua `inspect_html` rồi xử lý JSON trong cùng lượt `execute`; phải tự theo phân trang web. Code có quyền như `run_shell` trong môi trường task, không phải sandbox bổ sung. Xem [CODE_MODE.md](../../../docs/CODE_MODE.md) để biết API, ví dụ và giới hạn.
 
 Khi xử lý dữ liệu bảng, agent được hướng dẫn gọi `search_skill` với đối số `{"name":"table_manipulate"}`. Tool trả nội dung [skill](skills/table_manipulate/SKILL.md), hướng dẫn xử lý JSON trực tiếp, dùng pandas DataFrame hoặc chuyển sang CSV khi thích hợp. Agent vẫn cần kiểm tra phân trang, tính đầy đủ và các quy tắc nghiệp vụ. Việc agent gọi skill phụ thuộc model, không được harness cưỡng chế.
 

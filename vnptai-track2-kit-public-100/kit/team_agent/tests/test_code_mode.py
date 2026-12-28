@@ -31,7 +31,11 @@ class CodeModeTests(unittest.TestCase):
             source = f'''
 import json
 tables = tools.inspect_html(path={str(html)!r}, section='tables')
-table = tools.table_rows(path={str(html)!r}, table_index=tables['items'][0]['index'])
+output = {str(folder / 'rows.json')!r}
+summary = tools.inspect_html(path={str(html)!r}, section='rows', table_index=tables['items'][0]['index'], output_path=output)
+with open(output, encoding='utf-8') as f:
+    table = json.load(f)
+assert summary['exported_count'] == table['total'] == len(table['items'])
 rows = table['items'][1:]
 rules = tools.inspect_document(path={str(note)!r})
 check = tools.verify_evidence(kind='file', path={str(note)!r})
@@ -48,17 +52,18 @@ print(json.dumps({{'count': len(rows), 'sum': sum(int(r['cells'][1]['text']) for
             self.assertTrue(output['check']['passed'])
 
     def test_code_errors_return_failure(self):
-        result = run_code("table_rows(path='/missing.html', table_index=0)")
+        result = run_code("tools.inspect_html(path='/missing.html', section='tables')")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('FileNotFoundError', result.stderr)
 
-    def test_table_rows_rejects_preview_arguments(self):
-        result = run_code("table_rows(path='/missing.html', table_index=0, count=1)")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('table_rows controls', result.stderr)
+    def test_removed_table_rows_is_not_available(self):
+        result = run_code("print(hasattr(tools, 'table_rows'))")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'False')
+        self.assertEqual(_describe_catalog('table_rows', 'python_api')['matches'], [])
 
     def test_published_python_api_examples_execute(self):
-        for name in ('inspect_html', 'inspect_document', 'verify_evidence', 'table_rows', 'search_skill'):
+        for name in ('inspect_html', 'inspect_document', 'verify_evidence', 'search_skill'):
             with self.subTest(name=name):
                 entry = _describe_catalog(name, 'python_api')['matches'][0]
                 result = run_code(entry['example'])
