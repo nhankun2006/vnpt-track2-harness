@@ -45,6 +45,14 @@ def to_atif(steps, *, agent_name, agent_version, model_name=None, plan=None, cre
             if usage.get('total_tokens') is not None:
                 step['metrics']['extra'] = {'total_tokens': usage['total_tokens']}
         rendered.append(step)
+        advisor = entry.get('advisor')
+        if advisor:
+            text = advisor.get('advice') or ('No advice returned.' if advisor.get('no_advice') else 'Advisor unavailable.' if advisor.get('unavailable') else 'Waiting for advisor.')
+            advisor_step = {'step_id': len(rendered) + 1, 'source': 'agent', 'message': 'Advisor — ' + text,
+                            'extra': {'kind': 'advisor', **advisor}}
+            if advisor.get('started_at'):
+                advisor_step['timestamp'] = advisor['started_at']
+            rendered.append(advisor_step)
         verification = entry.get('batch_verification')
         if verification:
             text = verification.get('content')

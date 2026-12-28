@@ -22,6 +22,21 @@ Khi lịch sử vượt 120.000 ký tự ước lượng, agent nén kết quả
 
 Verifier LLM tự động hiện được tắt (`VERIFIER_ENABLED = False`); không có request verifier sau các loạt tool. Agent tự đánh giá và kiểm tra kết quả; tool `verify_evidence` vẫn có thể được agent gọi để chạy các check cụ thể, nhưng một check đạt không xác nhận toàn bộ nghiệp vụ đúng. Khi model không trả tool call, kể cả output bị cắt vì token, loop kết thúc. Nếu bật lại verifier, nó chạy sau mỗi hai lượt có tool call và có thể trả `continue` hoặc `stop`. Xem [flow của agent](../../../docs/AGENT_FLOW.md).
 
+Advisor LLM độc lập được bật để đưa gợi ý, không quyết định hoàn thành hay dừng agent.
+Advisor nhận task gốc và kết quả tool gần đây, không lấy plan/goal do agent lập làm đề bài.
+Nó chạy khi tool báo lỗi, `verify_evidence` báo check không đạt, hai lượt liên tiếp gọi
+cùng tool với cùng tham số, hoặc agent bắt đầu xử lý bảng/CSV/XLSX/JSON mà chưa tìm
+thành công capability bảng qua `search`/`describe`/`search_skill`. Advisor được
+hướng dẫn nhận diện bài xử lý nhiều record trong task và gợi ý tìm capability phù hợp;
+prompt chứa tóm tắt `search`, `describe`, `execute`, `table_rows` và `search_skill`.
+Mỗi attempt tối đa 2 request advisor, cách nhau ít nhất 3 lượt agent; nếu không còn
+đủ thời gian thì bỏ qua. Response rỗng hoặc `NO_ADVICE` không được chuyển lại agent;
+429 và lỗi advisor được ghi log rồi agent tiếp tục, không kích hoạt retry trial. Với 429
+của advisor, `Retry-After` được ghi nhận nhưng không đặt cooldown dài cho agent chính;
+request tiếp theo vẫn có thể gặp 429 từ gateway. Advisor
+là lời khuyên do model sinh, có thể sai và không bảo đảm agent thực hiện. Trajectory
+hiển thị riêng bước `Advisor` cùng trigger, usage, response hoặc lỗi.
+
 Tool `inspect_document` đọc theo trang PDF, dòng XLSX/text hoặc đoạn DOCX, tối đa 6.000 ký tự mỗi lần; dùng `next_char_offset` để đọc tiếp phần bị cắt. Với PDF, `total_pages` là tổng số trang và `next_page_offset` chỉ trang tiếp theo (bắt đầu từ 0); `truncated` chỉ nói về trang hiện tại. `next_pages_preview` cung cấp hai câu đầu ước lượng của các trang sau, giúp chọn trang liên quan; đọc trang đầy đủ trước khi kết luận. Nếu danh sách preview quá dài, dùng `next_preview_offset` làm `preview_offset` với cùng `offset` để xem tiếp; một preview dài quá 2.500 ký tự có cờ `truncated`. Phân tách câu dựa trên dấu câu nên có thể chưa chính xác với chữ viết tắt hay bố cục phức tạp. Tool dùng `pdfinfo` và `pdftotext`; nếu không lấy được số trang, tool báo lỗi. PDF scan cần render và xem ảnh; trang không trích được text có warning. XLSX dùng thư viện chuẩn, mặc định đọc giá trị cache, không tự tính lại công thức, và trả giá trị thô (ngày có thể là số serial). Các thao tác ghi file vẫn dùng `run_shell`.
 
 Tool `verify_evidence` cung cấp ba loại check đọc-only: `file` kiểm tra tồn tại, không rỗng và cấu trúc JSON/CSV hoặc định dạng tài liệu; `web` kiểm tra HTTP GET, status và text tùy chọn; `data` tính tổng một cột CSV bằng decimal và so với giá trị được chỉ định. Model phải cung cấp tiêu chí và nguồn phù hợp; một check đạt không xác nhận nội dung hoặc nghiệp vụ đúng. Không sử dụng test ẩn hay gold. Các helper chạy bên trong task container qua `environment.upload_file` và `environment.exec`.
