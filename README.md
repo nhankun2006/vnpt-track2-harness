@@ -39,7 +39,7 @@ Baseline gọi model mặc định qua gateway, thực thi shell và xem ảnh t
 
 Kiểm tra nhanh không cần Docker: `python -m unittest discover -s team_agent/tests`.
 
-Hướng dẫn tool đọc HTML có cấu trúc và phân trang: [HTML_TOOL.md](HTML_TOOL.md). Flow lập kế hoạch và thực thi: [AGENT_FLOW.md](AGENT_FLOW.md).
+Hướng dẫn tool đọc HTML có cấu trúc và phân trang: [HTML_TOOL.md](docs/HTML_TOOL.md). Flow lập kế hoạch và thực thi: [AGENT_FLOW.md](docs/AGENT_FLOW.md). Các tài liệu khác nằm trong [docs/](docs/).
 
 ## Batch chính thức và đóng gói
 
