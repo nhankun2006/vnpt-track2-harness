@@ -56,3 +56,15 @@ track2 submit pack b0001
 Mỗi batch dùng một mã mới và chạy một lượt cho mỗi task public. Không ghép các batch hoặc sửa task, `track2.json`, kết quả hay trajectory sau khi chạy. `resume` chỉ chạy lại các lượt đủ điều kiện theo quy định của BTC.
 
 `submit pack` đóng gói **kết quả của batch đã chạy**, tạo `batch_b0001.zip` trong thư mục kit để nộp qua cổng BTC; đây không phải lệnh đóng gói mã nguồn harness thành một package Python. Công cụ kiểm tra key bị lộ trong job, lượt trùng và giới hạn 200 MB. Xem README gốc trong kit để biết đầy đủ điều kiện và quy tắc nộp.
+
+## Xem trajectory qua các lần retry
+
+Skill `track2-trajectory-viewer` chạy độc lập, lưu bản sao trajectory quan sát được ngoài thư mục job và mở trang xem tại `http://127.0.0.1:8765`. Chạy từ gốc repo trước khi chạy task:
+
+```bash
+python3 .agents/skills/track2-trajectory-viewer/scripts/viewer.py -- track2 run <các đối số>
+```
+
+Có thể bỏ phần `-- track2 ...` để theo dõi một lệnh chạy ở terminal khác; dùng `--port` nếu cổng 8765 đã được dùng. Viewer tiếp tục chạy sau khi lệnh kết thúc; nhấn Ctrl-C để dừng. Nếu lệnh con còn chạy, Ctrl-C cũng kết thúc lệnh đó.
+
+Archive mặc định nằm ở `.trajectory-archive/` và không được đưa vào Git. Viewer chỉ đọc job, lưu từng phiên bản JSON quan sát được theo hash nội dung và không sửa kết quả gốc. Một attempt có thể có nhiều snapshot. Khởi động viewer trước `track2`: do dùng polling, viewer có thể bỏ sót file bị xóa quá nhanh và không khôi phục được trajectory đã mất trước đó. Archive có thể chứa dữ liệu nhạy cảm, cần kiểm tra trước khi chia sẻ. Xem [skill](.agents/skills/track2-trajectory-viewer/SKILL.md) để biết thêm cách dùng.

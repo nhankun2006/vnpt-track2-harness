@@ -16,3 +16,6 @@ batch_*.zip
 
 # The original public task set stays local (56 MB).
 vnptai-track2-kit-public-100/kit/tasks/public/
+
+# Local read-only trajectory viewer snapshots
+.trajectory-archive/
