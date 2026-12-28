@@ -40,7 +40,7 @@ def main():
     namespace = {'__name__': '__main__', 'inspect_html': inspect_html,
                  'inspect_document': inspect_document, 'verify_evidence': verify_evidence,
                  'table_rows': table_rows}
-    exec(compile(source, '<execute_code>', 'exec'), namespace)
+    exec(compile(source, '<execute>', 'exec'), namespace)
 
 
 if __name__ == '__main__':

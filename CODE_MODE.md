@@ -1,6 +1,18 @@
 # Code mode của TeamAgent
 
-`execute_code` nhận một trường `code` chứa Python, chạy trong container task qua
+Code mode cung cấp hai tool `search` và `execute`, lấy ý tưởng từ cách khám phá và
+thực thi của Cloudflare Code Mode. Đây là implementation Python cục bộ của harness,
+không sử dụng Cloudflare Workers, không có cùng sandbox hay toàn bộ tính năng của Cloudflare.
+Các tool khác của harness vẫn được cung cấp riêng.
+
+`search` tìm theo từ khóa trong danh mục cục bộ gồm các tool của harness, các Python
+API được `execute` cung cấp và metadata của skill. Ví dụ `{"query":"table skill"}`
+có thể trả skill `table_manipulate` với chỉ dẫn gọi `search_skill` để đọc nội dung;
+`{"query":"table rows"}` có thể trả chữ ký `table_rows`. Đây là tìm kiếm từ khóa,
+không phải tìm kiếm web, không tìm dữ liệu trong task hay tự đọc nội dung skill. Khi
+không có kết quả, thử tên tool hoặc từ khóa khác.
+
+`execute` nhận một trường `code` chứa Python, chạy trong container task qua
 `environment.exec`, với tối đa 60 giây và không vượt deadline chung. Harness upload
 runner và helper vào container bằng `environment.upload_file`. Không có dịch vụ ngoài
 hay thay đổi CLI của BTC. Mỗi lần gọi chạy tiến trình Python mới; các biến không giữ
@@ -18,7 +30,7 @@ Các hàm có sẵn nhận tham số keyword tương ứng với tool gốc:
   khi xong. Nhận `url` hoặc `path`, `table_index`, cùng `cookie_file`, `filter_text`,
   `filter_column` khi cần. Không nhận `section`, `output_path`, `offset` hay `count`.
 
-Ví dụ code truyền vào `execute_code` sau khi đã xác định nguồn và cột thực tế:
+Ví dụ code truyền vào `execute` sau khi đã xác định nguồn và cột thực tế:
 
 ```python
 tables = inspect_html(path='/tmp/orders.html', section='tables')
