@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from team_agent.task_tools import extract_snapshot, inspect_html, LIMIT
+from team_agent.task_tools import download_attachment, extract_snapshot, inspect_html, LIMIT
 
 HTML = '''<html><head><title>Report</title><base href="/app/"></head><body>
 <h1>Sales <em>today</em></h1><script><h1>ignore</h1></script>
@@ -82,6 +82,33 @@ class HtmlToolTests(unittest.TestCase):
         self.assertTrue(meta['navigation_truncated'])
         self.assertEqual(len(json.loads(Path(meta['output_path']).read_text())['links']), 20)
         self.assertLessEqual(len(json.dumps(meta)), LIMIT)
+
+    def test_download_attachment(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.headers.get('Cookie') == 'session=test' else 403)
+                self.send_header('Content-Type', 'application/pdf' if self.path == '/file' else 'text/html')
+                self.end_headers()
+                self.wfile.write(b'%PDF-1.4' if self.path == '/file' else b'<html>Login</html>')
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(('127.0.0.1', 0), Handler) as server, tempfile.TemporaryDirectory() as folder:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                cookie = Path(folder) / 'cookie'
+                cookie.write_text('session=test')
+                page = f'http://127.0.0.1:{server.server_port}/inbox'
+                path = Path(download_attachment(page_url=page, href='/file', cookie_file=cookie))
+                self.addCleanup(path.unlink)
+                self.assertEqual(path.suffix, '.pdf')
+                self.assertEqual(path.read_bytes(), b'%PDF-1.4')
+                for href in ('/login', '//other.invalid/file', 'file:///tmp/file'):
+                    with self.assertRaises(ValueError):
+                        download_attachment(page_url=page, href=href, cookie_file=cookie)
+            finally:
+                server.shutdown()
 
     def test_http_extracts_structured_data_and_pages_table_rows(self):
         class Handler(BaseHTTPRequestHandler):

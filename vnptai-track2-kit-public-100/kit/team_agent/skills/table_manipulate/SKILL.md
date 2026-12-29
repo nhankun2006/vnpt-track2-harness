@@ -62,5 +62,4 @@ print(dict(rows=len(df), selected=len(selected), orders=len(targets), unique_sku
 ```
 
 Keep IDs as strings. Parse dates and money explicitly. Verify coverage, join cardinality,
-cutoffs, ties and output requirements. If pandas is unavailable and cannot be installed
-within task restrictions, perform the equivalent query with the standard library.
+cutoffs, ties and output requirements. If pandas is unavailable, use the standard library. Do not install packages.

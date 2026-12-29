@@ -2,6 +2,21 @@
 
 `agent.py` chứa baseline `TeamAgent`: model/tool loop với shell và ảnh, giới hạn thời gian, ghi trajectory và usage. Chạy các task ví dụ với bộ chấm BTC để đo hiệu quả thực tế; chưa có kết quả hợp lệ cho toàn bộ 6 task. GUI hiện dựa vào việc model dùng shell để gọi desktop API và xem ảnh, cần đánh giá thêm.
 
+## Chuẩn bị thư viện offline
+
+Từ thư mục `kit/`, chạy một lần trên Linux x86-64 với Python 3.12 và uv. Chạy lại sau khi đổi `task-requirements.txt`.
+
+```bash
+.venv/bin/python build_runtime.py
+.venv/bin/track2 run -p tasks/examples --agent-import-path team_agent.agent:TeamAgent -n 1
+```
+
+Gói nén trong `.task-runtime/` chỉ dùng ở máy local và được Git bỏ qua. Khi clone mới cần tạo lại. Thiếu gói đúng phiên bản thì agent vẫn dùng các thư viện đã có trong task. Kiểm tra `steps[0].extra.runtime.bundled` và `imports` trong trajectory. Agent upload helper và dependency một lần trong setup. Không cài package qua mạng khi giải bài.
+
+Để dựng image harness, dùng `docker build --platform linux/amd64 -t track2-harness:local .` từ `kit/`. Docker tự tạo gói dependency từ file khóa phiên bản và chỉ copy mã harness với các file cần thiết. Không đưa file môi trường hoặc dữ liệu task vào image. Khi chuẩn bị ZIP nộp, kèm cả build_runtime.py, task-requirements.txt và Dockerfile.dockerignore cùng các file BTC yêu cầu.
+
+## Trajectory
+
 Các lượt chạy mới ghi `agent/trajectory.json` theo ATIF để Harbor View đọc trực tiếp. Nội dung mỗi response nằm trong `message` (tool call trong `tool_calls`), response ID nằm trong `steps[].extra.response_id`. Thời gian và thông tin chẩn đoán nằm trong `extra`; usage của model nằm trong `metrics`. Advisor được hiển thị như bước riêng và giữ response ID cùng nội dung gốc trong `extra`. Khi gọi model thất bại, trường `error` ghi loại lỗi, mã HTTP và `retry_after` nếu có; lỗi vẫn được chuyển cho Harbor xử lý. Trajectory của những lượt chạy cũ không có các trường mới này.
 
 Mỗi response model thành công được lưu thêm tại `extra.gateway_response`: toàn bộ
@@ -14,7 +29,7 @@ và kiểm tra trước khi chia sẻ. Lưu response đầy đủ cũng làm log
 
 Mỗi attempt còn có một file ATIF riêng trong `agent/attempts/`, tên gồm thời điểm UTC và UUID ngẫu nhiên 32 ký tự để tránh trùng. Harbor xóa toàn bộ thư mục trial trước khi retry, kể cả các file có tên riêng; agent giữ snapshot đã che credential trong bộ nhớ tiến trình và khôi phục các file attempt trước vào `self.logs_dir` ngay khi setup attempt tiếp theo. `trajectory.json` vẫn là attempt hiện tại để Harbor View đọc. Các bản cũ chỉ được khôi phục khi retry trong cùng tiến trình và setup của agent tiếp theo thực sự chạy; nếu tiến trình kết thúc hoặc retry dừng trước setup, snapshot trong bộ nhớ sẽ mất. Quy định kit chỉ cho harness ghi log trong `self.logs_dir`, nên không thể bảo đảm lưu qua việc Harbor xóa thư mục và tiến trình kết thúc bằng cách ghi thêm bản trên host. Không sửa job sau khi chạy.
 
-Agent chính, Advisor và retry dùng chung khoảng cách 12 giây cùng ngân sách thử nghiệm 5 RPM và 60.000 TPM trong mỗi attempt. Khi bị 429 mà thiếu `Retry-After`, đợi qua đầu phút theo giờ gateway. Xem [điều phối request](../../../docs/LLM_COOLDOWN.md).
+Agent chính, Advisor và retry dùng chung AIMD, khởi điểm cách 12 giây với ngân sách 5 RPM và 60.000 TPM trong mỗi attempt. Khi bị 429 mà thiếu `Retry-After`, đợi qua đầu phút theo giờ gateway. Xem [điều phối request](../../../docs/LLM_COOLDOWN.md).
 
 Mỗi response 429 được ghi tại `rate_limits[].response`, gồm status, body tối đa 4.096 ký tự, cờ cắt ngắn và các header chẩn đoán được chọn (rate limit, retry, request ID, content type, date). HTTP error cuối cùng cũng được ghi tại `error.response`, kể cả khi lỗi xảy ra ở advisor. Các trường này chỉ ghi vào trajectory, không thêm vào hội thoại gửi model. API key và các chuỗi credential phổ biến được che; header nhạy cảm không nằm trong danh sách được lưu. Đây không phải bản sao đầy đủ mọi header hay body dài.
 
@@ -46,9 +61,9 @@ Tool `verify_evidence` cung cấp ba loại check đọc-only: `file` kiểm tra
 
 Tool `inspect_html` đọc HTML tĩnh có cấu trúc và giới hạn output; xem [hướng dẫn](../../../docs/HTML_TOOL.md).
 
-Code mode có `search` dùng BM25 để tìm tool, Python API và skill; `describe` trả schema, kiểu kết quả và ví dụ cho capability tìm được. `execute` chạy Python trong container task và inject namespace `tools` gồm `inspect_html`, `extract_snapshot`, `read_file`, `verify_evidence` và `search_skill`. Dữ liệu trung gian ở lại trong tiến trình Python; chỉ stdout/stderr giới hạn được đưa về model. Có thể export các dòng qua `inspect_html` rồi xử lý JSON trong cùng lượt `execute`; phải tự theo phân trang web. Code có quyền như `run_shell` trong môi trường task, không phải sandbox bổ sung. Xem [CODE_MODE.md](../../../docs/CODE_MODE.md) để biết API, ví dụ và giới hạn.
+Code mode có `search` dùng BM25 để tìm tool, Python API và skill; `describe` trả schema, kiểu kết quả và ví dụ cho capability tìm được. `execute` chạy Python trong container task và nạp module `tools` hỗ trợ `import tools`, gồm `batch_html`, `checkpoint`, `restore`, `inspect_html`, `extract_snapshot`, `read_file`, `verify_evidence` và `search_skill`. Dữ liệu trung gian ở lại trong tiến trình Python; chỉ stdout/stderr giới hạn được đưa về model. Có thể export các dòng qua `inspect_html` rồi xử lý JSON trong cùng lượt `execute`; phải tự theo phân trang web. Code có quyền như `run_shell` trong môi trường task, không phải sandbox bổ sung. Xem [CODE_MODE.md](../../../docs/CODE_MODE.md) để biết API, ví dụ và giới hạn.
 
-Khi xử lý dữ liệu bảng, agent được hướng dẫn tìm và đọc [skill](skills/table_manipulate/SKILL.md) qua `search_skill`. Skill ưu tiên chuyển JSON đầy đủ thành pandas DataFrame rồi lọc, join và tổng hợp trong code mode; khi pandas không khả dụng hoặc không được phép cài, agent có thể dùng thư viện chuẩn. Agent vẫn cần kiểm tra phân trang, tính đầy đủ và các quy tắc nghiệp vụ. Khi nhận diện bảng, harness tự đọc skill nếu agent chưa đọc thành công.
+Khi xử lý dữ liệu bảng, agent được hướng dẫn tìm và đọc [skill](skills/table_manipulate/SKILL.md) qua `search_skill`. Skill ưu tiên chuyển JSON đầy đủ thành pandas DataFrame rồi lọc, join và tổng hợp trong code mode; khi pandas không khả dụng, agent dùng thư viện chuẩn. Agent vẫn cần kiểm tra phân trang, tính đầy đủ và các quy tắc nghiệp vụ. Khi nhận diện bảng, harness tự đọc skill nếu agent chưa đọc thành công.
 
 Với job cũ được tạo trước khi agent ghi ATIF, tạo bản sao trajectory để xem trong Harbor View (không sửa thư mục job gốc):
 

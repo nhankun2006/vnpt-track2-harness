@@ -19,3 +19,6 @@ vnptai-track2-kit-public-100/kit/tasks/public/
 
 # Local read-only trajectory viewer snapshots
 .trajectory-archive/
+
+# Offline Python dependencies for task containers
+.task-runtime/
