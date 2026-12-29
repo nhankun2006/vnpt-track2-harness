@@ -21,7 +21,7 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
-from team_agent import oracle_interviews, oracle_sales
+from team_agent import oracle_interviews, oracle_prices, oracle_sales
 from team_agent.guidance import feedback
 from team_agent.oracle_routes import identify
 from team_agent.runtime import SKILLS, TaskRuntime
@@ -784,6 +784,42 @@ class TeamAgent(BaseAgent):
         except Exception as exc:
             return f"Tool failed ({type(exc).__name__}): {exc}", None
 
+    async def _run_prices(self, instruction, route, environment, deadline, steps, call_model):
+        task = oracle_prices.recognize(instruction)
+        if not task or not {"pypdf", "bs4", "requests"}.issubset(self._runtime.libraries):
+            return False
+
+        async def tool(name, args):
+            call = {"id": "prices_" + name, "name": name, "arguments": json.dumps(args)}
+            steps.append({"started_at": _timestamp(), "tool_calls": [call], "oracle_family": route.family,
+                          "runtime": {"bundled": self._runtime.bundled, "imports": self._runtime.libraries}})
+            call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                     deadline - time.monotonic())
+            return call["result"], image
+
+        transcription = ""
+        if task.notice and task.notice.endswith(".png"):
+            _, image = await tool("view_image", {"path": task.notice})
+            if not image:
+                return False
+            record = {}
+            steps.append(record)
+            await call_model(record, messages=[{"role": "user", "content": [
+                {"type": "text", "text": oracle_prices.VISION_PROMPT},
+                {"type": "image_url", "image_url": {"url": image}},
+            ]}], max_tokens=2048)
+            transcription = record["content"] or ""
+        code = f"from oracle_prices import run\nrun({instruction!r}, {transcription!r})"
+        if len(code) > 12000:
+            return False
+        result, _ = await tool("execute", {"code": code})
+        if result.startswith("exit_code: 0\nstdout:\nPricing preflight declined:"):
+            return False
+        if not result.startswith("exit_code: 0\nstdout:\nPrices verified:"):
+            # A save may have completed even when the response was lost.
+            raise RuntimeError("Unconfirmed price update. Check the catalog before retrying.")
+        return True
+
     async def run(self, instruction, environment, context) -> None:
         connection = self.model_connection
         secret = connection.api_key
@@ -905,6 +941,10 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family == "d1.cap-nhat-gia-hang-loat":
+                if await self._run_prices(instruction, route, environment, deadline, steps, call_model):
+                    return
+                self._save(steps, secret)
             if route:
                 messages[0]["content"] += (
                     "\nSuggested strategy, subject to the task instructions and current documents: "

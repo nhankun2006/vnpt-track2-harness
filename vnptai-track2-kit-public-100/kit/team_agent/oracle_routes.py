@@ -13,7 +13,8 @@ class Route:
 # One branch per family. Never use trial metadata, seed IDs or sample answers.
 ROUTES = (
     Route(
-        "d1.cap-nhat-gia-hang-loat", ('cập nhật giá nhập', 'giá bán', 'mặt hàng'),
+        "d1.cap-nhat-gia-hang-loat", ('cập nhật giá nhập', 'giá bán', 'mặt hàng',
+                                      'quy_che_dinh_gia_ban.pdf', 'da_doi_gia_ban', 'giu_gia_ban'),
         "Ghép mã hàng của cửa hàng với bảng giá mới. Kiểm tra giá nhập và giá bán sau khi lưu, đối "
         "chiếu các mã không thuộc yêu cầu."
     ),

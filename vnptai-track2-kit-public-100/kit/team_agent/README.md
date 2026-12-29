@@ -19,9 +19,17 @@ Gói nén trong `.task-runtime/` chỉ dùng ở máy local và được Git b�
 
 `oracle_routes.py` khai báo mỗi dạng một lần trong `ROUTES`. Hàm `identify` chỉ đọc nội dung đề, chuẩn hóa Unicode, hoa thường và khoảng trắng. Khi đúng một dạng khớp, agent thêm hướng giải cho dạng đó và ghi `steps[0].extra.oracle_family`. Nếu thiếu dấu hiệu hoặc nhiều dạng cùng khớp, agent dùng luồng mặc định.
 
-Các nhánh public hiện dùng model cùng hướng giải riêng. Khi triển khai solver cho một dạng, dùng `route.family` trong `TeamAgent.run` để gọi module tương ứng. Đọc tham số từ đề và dữ liệu trong môi trường, kiểm tra kết quả sau thao tác. Nếu đã ghi dữ liệu thì đối chiếu trạng thái trước khi thử lại để tránh ghi trùng.
+Các dạng chưa có solver dùng model cùng hướng giải riêng. Khi triển khai solver cho một dạng, dùng `route.family` trong `TeamAgent.run` để gọi module tương ứng. Đọc tham số từ đề và dữ liệu trong môi trường, kiểm tra kết quả sau thao tác. Nếu đã ghi dữ liệu thì đối chiếu trạng thái trước khi thử lại để tránh ghi trùng.
 
 Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_routes` từ kit. Khi có bộ public, test đối chiếu cả 100 đề và các bản biến đổi với tên dạng trong thư mục. Tên thư mục chỉ dùng trong test. Bài kiểm tra này đo nhận diện, chưa đo độ chính xác của lời giải.
+
+## D1 cập nhật giá hàng loạt
+
+Một nhánh `d1.cap-nhat-gia-hang-loat` dùng chung cho bảng đã duyệt, thông báo PDF và thông báo PNG. Bảng và PDF chạy trong một lần `execute`. PNG cần thêm một lượt model chép bảng. Cần gói offline có `pypdf`, `requests` và `bs4`.
+
+`oracle_prices.py` đọc quy chế từng bài, ghép mã cửa hàng hoặc cặp nhà cung cấp và mã hàng NCC, rồi tính giá và áp dụng ngoại lệ theo thứ tự trong quy chế. `price_shop.py` xử lý phân trang và lưu giá. Solver lưu trạng thái ban đầu trong thư mục tạm của Code Mode và đối chiếu toàn bộ danh mục sau khi ghi. Nếu gặp lỗi kết nối, solver đọc lại danh mục trước khi thử tiếp. Khi chưa đủ thông tin và chưa ghi gì, agent quay về luồng mặc định.
+
+Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_prices` để kiểm tra bằng dữ liệu giả lập. Cần benchmark riêng để xác nhận việc đọc ảnh và lưu giá trên hệ thống của đề.
 
 ## D5 xếp lịch phỏng vấn
 
