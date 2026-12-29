@@ -23,6 +23,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
+from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
@@ -1149,6 +1150,9 @@ class TeamAgent(BaseAgent):
             route = identify(instruction)
             if route and route.family == "d5.cap-nhat-thong-tin-khach" and "THIEU_DAU" in instruction:
                 if await self._vouchers(None, environment, deadline, steps, call_model, route.family, customers):
+                    return
+            if route and route.family == "d5.chon-nha-cung-cap" and "bi_loai" in instruction:
+                if await self._vouchers(None, environment, deadline, steps, call_model, route.family, suppliers):
                     return
             if route and route.family in oracle_receipts.SOLVERS:
                 async def receipt_tool(name, args):
