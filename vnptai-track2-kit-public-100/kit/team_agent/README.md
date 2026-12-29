@@ -37,6 +37,12 @@ Sau khi nhận diện đề, `oracle_receipts.py` dùng một lệnh Code Mode �
 
 Với phiếu thu, Pillow phóng to vùng viết tay trên mẫu ngang. Nếu không đọc được cả lô, agent thử lại trên bản gốc. Khi số và chữ lệch nhau, agent đọc riêng dòng chữ trên bản đã che số của mẫu ngang, ưu tiên `v-pro` nếu có trong `VNPTAI_MODELS`. Python đổi chữ sang đồng và gộp theo số phiếu. Với hóa đơn bán lẻ, agent giữ riêng các tên gần giống, không suy ngược tổng bị mờ từ tiền thừa và chỉ đánh dấu các tổng bị ảnh hưởng. XLSX cần `openpyxl`.
 
+## D4 đọc báo cáo, hợp đồng và hóa đơn trong Xem chứng từ
+
+Agent kiểm tra đề và bố cục màn hình 1280×800 trước khi dùng chuột lật trang. `document_viewer.py` cuộn từng trang, ghép các phần trùng nhau bằng Pillow và dừng khi chỉ báo trang không đổi. Một lượt model chép dữ liệu của cả lô. Python kiểm tra các khoản trên báo cáo, phân biệt lương thử việc ban đầu với lương gia hạn hoặc chọn đúng hóa đơn theo tên cửa hàng.
+
+Agent chỉ nhập sau khi xác thực dữ liệu. Từng ô được đọc lại trước và sau khi bấm lưu, đồng thời kiểm tra thông báo lưu thành công. Nếu thiếu bằng chứng trước khi nhập, agent quay về luồng mặc định. Sau khi bắt đầu nhập, lỗi xác nhận sẽ dừng lượt chạy để tránh ghi đè hoặc lưu lần nữa.
+
 ## D5 xếp lịch phỏng vấn
 
 Với đề có hộp thư tuyển dụng, quy chế PDF, lịch XLSX và thông báo PNG, agent dùng một lượt model đọc ảnh rồi gọi `oracle_interviews.run` qua Code Mode. Cần gói offline ở trên cho `openpyxl`, `pypdf`, `requests` và `bs4`. Solver xác thực thư, tối ưu lịch theo quy chế, ghi hai tệp JSON và đối chiếu thư đã gửi sau mỗi lần POST. Nếu hộp thư có phản hồi mâu thuẫn, solver dừng để tránh gửi trùng.
