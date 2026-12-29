@@ -347,6 +347,49 @@ def _plain_page(text, args, source, status, title, table_count):
     return result
 
 
+class _NoAttachmentRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def download_attachment(*, page_url, href, cookie_file=None):
+    """Fetch a same-origin link without following redirects or exposing cookies."""
+    def origin(url):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+            raise ValueError('Expected HTTP(S) task URL without credentials')
+        return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)
+
+    url = urllib.parse.urljoin(page_url, href)
+    if origin(url) != origin(page_url):
+        raise ValueError('Attachment must have the same origin as the page')
+    request = urllib.request.Request(url)
+    if cookie_file:
+        cookie = Path(cookie_file).read_text(encoding='utf-8').strip()
+        if len(cookie.splitlines()) != 1:
+            raise ValueError('Expected a single Cookie header value')
+        request.add_unredirected_header('Cookie', cookie)
+    limit = 20 * 1024 * 1024
+    with urllib.request.build_opener(_NoAttachmentRedirect()).open(request, timeout=20) as response:
+        content_type = response.headers.get_content_type()
+        data = response.read(limit + 1)
+        filename = response.headers.get_filename() or urllib.parse.urlsplit(url).path
+    if len(data) > limit:
+        raise ValueError('Attachment exceeds 20 MiB')
+    if not data or content_type in ('text/html', 'application/xhtml+xml') or data.lstrip().lower().startswith((b'<!doctype html', b'<html')):
+        raise ValueError('Expected attachment, check login and link')
+    suffix = Path(filename).suffix.lower()
+    if data.startswith(b'%PDF-'):
+        suffix = '.pdf'
+    elif suffix == '.pdf' or content_type == 'application/pdf':
+        raise ValueError('Invalid PDF, check login and link')
+    elif not re.fullmatch(r'\.[a-z0-9]{1,10}', suffix):
+        suffix = '.bin'
+    with tempfile.NamedTemporaryFile(dir='/tmp', suffix=suffix, delete=False) as stream:
+        stream.write(data)
+        return stream.name
+
+
 class _SafeHTMLRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)

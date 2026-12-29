@@ -43,6 +43,11 @@ files and query their data in code. Print only schemas during discovery. Follow 
 check completeness: previews or truncated output do not establish full coverage.
 The harness handles any file transfers needed for these tools; upload_file and
 download_file are internal APIs, not tools you can call. Task services may be simulated.
+For attachment links on permitted task sites, use tools.download_attachment(page_url=page_url,
+href=href, cookie_file=cookie_path) inside execute, then tools.read_file(path=local_path).
+Use the original page URL and a raw Cookie header file if needed. Never print cookies.
+Check optional imports first. If pandas or requests is absent, use csv, json, collections
+and urllib.request or built-in tools immediately. Do not spend turns installing packages.
 First understand the user's concrete goal, required deliverables and constraints. Work
 backwards from the desired outcome to identify the minimum necessary intermediate
 outcomes and their completion criteria. Call update_plan once with that goal and a
@@ -176,6 +181,13 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
     rows = tools.extract_snapshot(path=meta['output_path'], ref=meta['tables'][0]['ref'], fields={'id': 'ID'})
     print(len(rows))
     Path(meta['output_path']).unlink()"""})
+    catalog.append({
+        'kind': 'python_api', 'name': 'download_attachment',
+        'signature': 'tools.download_attachment(*, page_url, href, cookie_file=None) -> str',
+        'description': 'Download a same-origin HTTP(S) attachment link from a task page, e.g. email PDF.',
+        'usage': 'Pass the original page URL, link and optional raw Cookie header file. No redirects.',
+        'result': 'Temporary local path for read_file, maximum 20 MiB.',
+        'example': "path = tools.download_attachment(page_url=url, href=link['href'])\nprint(tools.read_file(path=path))"})
     catalog.extend([
         {'kind': 'skill', 'name': 'table_manipulate',
          'description': 'Skill for extracting, cleaning, joining and analyzing tables using JSON and pandas DataFrames. Kỹ năng xử lý bảng dữ liệu.',
@@ -251,6 +263,9 @@ ADVISOR_TIMEOUT_SECONDS = 20
 LLM_REQUEST_INTERVAL = 12.0
 LLM_RPM = 5
 LLM_TPM = 60_000
+LLM_MAX_RPM = 15
+LLM_MAX_TPM = 150_000
+FINALIZE_SECONDS = 120
 LLM_RATE_LIMIT_RETRIES = 2
 LLM_BACKOFF_BASE = 5.0
 MAX_ERROR_BODY_CHARS = 4096
@@ -430,18 +445,35 @@ class _RequestCoordinator:
     def __init__(self):
         self._next_allowed = 0.0
         self._window = []
+        self.rpm, self.tpm = LLM_RPM, LLM_TPM
+        self._review_at = time.monotonic() + 60
+        self._rpm_pressure = self._tpm_pressure = self._success = False
+
+    def _review(self, now):
+        if now < self._review_at:
+            return
+        if self._success:
+            if self._rpm_pressure and self.rpm < LLM_MAX_RPM:
+                self.rpm += 1
+            if self._tpm_pressure and self.tpm < LLM_MAX_TPM:
+                self.tpm = min(LLM_MAX_TPM, self.tpm + 15_000)
+        self._review_at = now + 60
+        self._rpm_pressure = self._tpm_pressure = self._success = False
 
     async def acquire(self, deadline: float, tokens=0, record=None) -> bool:
         while True:
             now = time.monotonic()
+            self._review(now)
             self._window = [(t, n) for t, n in self._window if t + 60 > now]
             used = sum(n for _, n in self._window)
             allowed = self._next_allowed
-            if len(self._window) >= LLM_RPM:
-                allowed = max(allowed, self._window[-LLM_RPM][0] + 60)
+            self._rpm_pressure |= allowed > now or len(self._window) >= self.rpm
+            self._tpm_pressure |= used + tokens > self.tpm
+            if len(self._window) >= self.rpm:
+                allowed = max(allowed, self._window[-self.rpm][0] + 60)
             remaining = used
             for start, cost in self._window:
-                if remaining + tokens <= LLM_TPM:
+                if remaining + tokens <= self.tpm:
                     break
                 allowed = max(allowed, start + 60)
                 remaining -= cost
@@ -449,22 +481,32 @@ class _RequestCoordinator:
             wait = max(0.0, allowed - now)
             if record is not None:
                 record.setdefault('request_budget', []).append(dict(
-                    prior_requests=len(self._window), prior_tokens=used,
+                    rpm=self.rpm, tpm=self.tpm, prior_requests=len(self._window), prior_tokens=used,
                     estimated_tokens=tokens, wait_seconds=round(wait, 3)))
             if wait + 1 >= deadline - now:
                 return False
             if not wait:
                 self._window.append((now, tokens))
-                self._next_allowed = now + LLM_REQUEST_INTERVAL
+                self._next_allowed = now + LLM_REQUEST_INTERVAL * LLM_RPM / self.rpm
                 return True
             await asyncio.sleep(wait)
 
-    def settle(self, tokens):
+    def settle(self, tokens=None):
         # call_model awaits one completion before starting another request.
-        self._window[-1] = (self._window[-1][0], tokens)
+        self._success = True
+        if tokens is not None:
+            self._window[-1] = (self._window[-1][0], tokens)
 
     def cooldown(self, delay: float) -> None:
-        self._next_allowed = max(self._next_allowed, time.monotonic() + delay)
+        now = time.monotonic()
+        self.rpm = max(3, int(self.rpm * 0.6))
+        self.tpm = max(40_000, int(self.tpm * 0.6))
+        self._review_at = now + max(60, delay)
+        self._rpm_pressure = self._tpm_pressure = self._success = False
+        self._next_allowed = max(self._next_allowed, now + delay)
+        if self._window:
+            self._next_allowed = max(self._next_allowed, self._window[-1][0]
+                                     + LLM_REQUEST_INTERVAL * LLM_RPM / self.rpm)
 
 
 def _timestamp() -> str:
@@ -663,7 +705,7 @@ class TeamAgent(BaseAgent):
             if name in ("execute", "execute_code"):
                 code = args.get("code")
                 if set(args) != {"code"} or not isinstance(code, str) or not code.strip() or len(code) > 12000:
-                    raise ValueError("code must be a nonempty Python string of at most 12000 characters")
+                    raise ValueError("Pass {\"code\": \"print(1)\"} with your Python code. Split scripts over 12000 characters into smaller calls.")
                 identity = uuid.uuid4().hex
                 helper = f"/tmp/team_agent_task_tools_{identity}.py"
                 runner = f"/tmp/team_agent_code_mode_{identity}.py"
@@ -727,6 +769,7 @@ class TeamAgent(BaseAgent):
         async def call_model(record, *, timeout_cap=None, retry_on_limit=True, **kwargs):
             record["started_at"] = _timestamp()
             started = time.monotonic()
+            record["max_tokens"] = kwargs.get("max_tokens")
             last_rate_limit = None
             try:
                 retry_limit = LLM_RATE_LIMIT_RETRIES if retry_on_limit else 0
@@ -754,8 +797,9 @@ class TeamAgent(BaseAgent):
                         self._save(steps, secret)
                         if attempt == retry_limit:
                             raise
+                coordinator.settle((response.usage.prompt_tokens or 0) + (response.usage.completion_tokens or 0)
+                                   if response.usage else None)
                 if response.usage:
-                    coordinator.settle((response.usage.prompt_tokens or 0) + (response.usage.completion_tokens or 0))
                     context.n_input_tokens += response.usage.prompt_tokens or 0
                     context.n_output_tokens += response.usage.completion_tokens or 0
                     record["usage"] = {"prompt_tokens": response.usage.prompt_tokens,
@@ -793,6 +837,8 @@ class TeamAgent(BaseAgent):
                 self._save(steps, secret)
 
         try:
+            truncated = 0
+            warned = False
             for step_index in range(MAX_STEPS):
                 remaining = deadline - time.monotonic()
                 if remaining <= 1:
@@ -803,9 +849,20 @@ class TeamAgent(BaseAgent):
                 self._save(steps, secret)
                 names = {'update_plan'} if self._plan is None else active_tools
                 schemas = [tool for tool in TOOLS if tool['function']['name'] in names]
+                if remaining <= FINALIZE_SECONDS and not warned:
+                    warned = True
+                    messages.append({"role": "user", "content":
+                        "Time is short. Prioritize writing required outputs now, then verify them. "
+                        "Skip optional exploration. Never invent missing data."})
+                    entry["deadline_warning"] = True
+                cap = 2048 if self._plan is None else 4096
+                if truncated and not warned:
+                    estimate = _estimate_tokens(dict(messages=messages, tools=schemas))
+                    if estimate + cap * 2 <= 64000:
+                        cap *= 2
                 response = await call_model(entry, messages=messages, tools=schemas,
                     tool_choice={"type": "function", "function": {"name": "update_plan"}} if self._plan is None else "auto",
-                    parallel_tool_calls=True, max_tokens=4096)
+                    parallel_tool_calls=True, max_tokens=cap)
                 if not response.choices:
                     entry["error"] = {"type": "EmptyChoices"}
                     self._save(steps, secret)
@@ -814,6 +871,20 @@ class TeamAgent(BaseAgent):
                 message = choice.message
                 entry.update({"finish_reason": choice.finish_reason, "content": message.content})
                 self._save(steps, secret)
+                if choice.finish_reason == "length":
+                    # Never execute a partially generated batch, even if its first call parses.
+                    for call in entry["tool_calls"]:
+                        call["status"] = "skipped_truncated"
+                    self._save(steps, secret)
+                    truncated += 1
+                    if truncated >= 3:
+                        break
+                    messages.append({"role": "user", "content":
+                        "Output truncated. No calls from that batch ran. Retry only the smallest "
+                        "complete operation with valid JSON. Keep plans brief. Split long Python "
+                        "into short scripts saved in /tmp and reuse them across execute calls."})
+                    continue
+                truncated = 0
                 messages.append(self._redact_credentials(message.model_dump(exclude_none=True)))
                 if not message.tool_calls:
                     break
@@ -909,7 +980,7 @@ class TeamAgent(BaseAgent):
                         {"type": "text", "text": "Image returned by view_image:"},
                         {"type": "image_url", "image_url": {"url": image}},
                     ]})
-                if ADVISOR_ENABLED and self._plan is not None:
+                if ADVISOR_ENABLED and self._plan is not None and deadline - time.monotonic() > FINALIZE_SECONDS:
                     trigger = _advisor_trigger(steps)
                     can_advise = (advisor_calls < ADVISOR_MAX_CALLS
                                   and step_index - last_advisor_step >= ADVISOR_MIN_BATCH_GAP
