@@ -35,7 +35,13 @@ Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_prices` để 
 
 Sau khi nhận diện đề, `oracle_receipts.py` dùng một lệnh Code Mode để liệt kê ảnh và chuẩn bị bản phóng to trong thư mục tạm. Agent gửi tối đa 12 ảnh có đánh số trong một lượt. Khi thiếu ảnh, mã trùng mâu thuẫn hoặc sai số cửa hàng, agent quay về luồng mặc định. Lệnh thứ hai ghi CSV hoặc XLSX vào file tạm, đọc lại và chỉ thay file đích sau khi đối chiếu.
 
-Với phiếu thu, Pillow phóng to vùng viết tay trên mẫu ngang. Nếu không đọc được cả lô, agent thử lại trên bản gốc. Khi số và chữ lệch nhau, agent đọc riêng dòng chữ trên bản đã che số của mẫu ngang, ưu tiên `v-pro` nếu có trong `VNPTAI_MODELS`. Python đổi chữ sang đồng và gộp theo số phiếu. Với hóa đơn bán lẻ, agent giữ riêng các tên gần giống, không suy ngược tổng bị mờ từ tiền thừa và chỉ đánh dấu các tổng bị ảnh hưởng. XLSX cần `openpyxl`.
+Với phiếu thu, Pillow phóng to vùng viết tay trên mẫu ngang. Nếu cấu hình có `v-flash` khác model chính, agent dùng thêm một lượt đọc độc lập tên người nộp trên chính lô ảnh đó. Chỉ nhận thay đổi cho một âm tiết ở giữa tên khi hai chữ đầu khớp, độ dài chênh tối đa một ký tự và lần đọc sau nhận ra thêm dấu. Đây là cách xử lý gần đúng, vẫn có thể nhầm tên. Nếu không đọc được cả lô, agent thử lại trên bản gốc. Khi số và chữ lệch nhau, agent đọc riêng dòng chữ trên bản đã che số của mẫu ngang, ưu tiên `v-pro` nếu có trong `VNPTAI_MODELS`. Python đổi chữ sang đồng và gộp theo số phiếu. Với hóa đơn bán lẻ, agent giữ riêng các tên gần giống, không suy ngược tổng bị mờ từ tiền thừa và chỉ đánh dấu các tổng bị ảnh hưởng. XLSX cần `openpyxl`.
+
+## D4 đọc báo cáo, hợp đồng và hóa đơn trong Xem chứng từ
+
+Agent kiểm tra đề và bố cục màn hình 1280×800 trước khi dùng chuột lật trang. `document_viewer.py` cuộn từng trang, ghép các phần trùng nhau bằng Pillow và dừng khi chỉ báo trang không đổi. Một lượt model chép dữ liệu của cả lô. Python kiểm tra các khoản trên báo cáo, phân biệt lương thử việc ban đầu với lương gia hạn hoặc chọn đúng hóa đơn theo tên cửa hàng.
+
+Agent chỉ nhập sau khi xác thực dữ liệu. Từng ô được đọc lại trước và sau khi bấm lưu, đồng thời kiểm tra thông báo lưu thành công. Nếu thiếu bằng chứng trước khi nhập, agent quay về luồng mặc định. Sau khi bắt đầu nhập, lỗi xác nhận sẽ dừng lượt chạy để tránh ghi đè hoặc lưu lần nữa.
 
 ## D5 xếp lịch phỏng vấn
 

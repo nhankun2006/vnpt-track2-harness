@@ -81,23 +81,28 @@ def _cmd(*args, **kwargs):
                           timeout=5, stdout=subprocess.PIPE, **kwargs).stdout
 
 
-def _layout():
+def _layout(count=3, locate_save=False):
     # The toolbar can be above or below the form. Locate the white left
-    # edge of Next and the three white entry interiors in the lower panel.
+    # edge of Next and the white entry interiors in the lower panel.
     title = _cmd("xdotool", "search", "--onlyvisible", "--name", ".", "getwindowname", "%@")
     pixels = _cmd("import", "-window", "root", "-depth", "8", "gray:-")
     if title.decode().strip() != "Xem chứng từ" or len(pixels) != 1280 * 800:
         raise ValueError("Unexpected desktop")
 
     def centers(x, height):
-        column = pixels[550 * 1280 + x::1280]
-        return [550 + m.start() + height // 2 for m in re.finditer(b"\xff+", column)
+        column = pixels[510 * 1280 + x::1280]
+        return [510 + m.start() + height // 2 for m in re.finditer(b"\xff+", column)
                 if len(m[0]) == height]
 
     toolbar, = centers(238, 29)
     fields = centers(1230, 19)
-    if len(fields) != 3 or fields[-1] - fields[0] != 58:
+    if len(fields) != count or any(b - a != 29 for a, b in zip(fields, fields[1:])):
         raise ValueError("Unexpected form")
+    if locate_save:
+        start = (fields[-1] + 24) * 1280
+        button, = [m.start() + 53 for m in re.finditer(b"\xff+", pixels[start:start + 1280])
+                   if len(m[0]) == 107]
+        return toolbar, fields, button
     return toolbar, fields
 
 
@@ -119,7 +124,7 @@ def capture(page, folder):
 
 
 def save(answer):
-    _, fields = _layout()
+    _, fields, button = _layout(len(answer), locate_save=True)
     for y, value in zip(fields, answer, strict=True):
         _click(1120, y)
         _cmd("xdotool", "key", "End", "shift+Home", "BackSpace")
@@ -137,10 +142,10 @@ def save(answer):
                 raise RuntimeError("Unexpected field value")
 
     verify()
-    _click(965, fields[-1] + 38)
-    # A failed save may also leave all three entries populated. Check the
+    _click(button, fields[-1] + 38)
+    # A failed save may also leave entries populated. Check the
     # green acknowledgement below the button before reading the form back.
-    status = _cmd("import", "-window", "root", "-crop", f"130x22+900+{fields[-1] + 61}",
+    status = _cmd("import", "-window", "root", "-crop", f"130x22+{button - 65}+{fields[-1] + 61}",
                   "-depth", "8", "rgb:-")
     if sum(g > max(r, b) + 40 for r, g, b in zip(status[::3], status[1::3], status[2::3])) < 20:
         raise RuntimeError("Missing save acknowledgement")

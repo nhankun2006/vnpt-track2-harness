@@ -68,14 +68,14 @@ class ReceiptTests(unittest.TestCase):
             if name == "import":
                 return bytes([0, 128, 0]) * 30
 
-        with patch.object(receipts, "_layout", return_value=(574, [636, 665, 694])), \
+        with patch.object(receipts, "_layout", return_value=(574, [636, 665, 694], 965)), \
                 patch.object(receipts, "_click") as click, patch.object(receipts.subprocess, "run"), \
                 patch.object(receipts, "_cmd", side_effect=command), self.assertRaisesRegex(RuntimeError, "field"):
             receipts.save(("Bột", "1", "21"))
         self.assertEqual([c.args for c in click.call_args_list if c.args[0] != 1120], [(965, 732)])
 
     def test_mismatched_readback_never_clicks_save(self):
-        with patch.object(receipts, "_layout", return_value=(574, [636, 665, 694])), \
+        with patch.object(receipts, "_layout", return_value=(574, [636, 665, 694], 965)), \
                 patch.object(receipts, "_click") as click, patch.object(receipts.subprocess, "run"), \
                 patch.object(receipts, "_cmd", return_value=b"wrong"), self.assertRaises(RuntimeError):
             receipts.save(("Bột", "1", "21"))
