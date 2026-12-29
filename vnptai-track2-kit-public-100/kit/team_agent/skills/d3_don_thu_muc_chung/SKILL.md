@@ -51,6 +51,11 @@ Khi đề bài yêu cầu sắp xếp tài liệu dự án trong `/app/chia_se/`
 
 ## Validate output
 ```python
+import d3_tools
+
+before_hashes = tools.restore("before")
+if before_hashes is None:
+    raise RuntimeError("Thiếu checkpoint before để đối chiếu dữ liệu gốc")
 check = d3_tools.validate_d3_output("d3.don-thu-muc-chung", "/app/output", source_dir="/app/chia_se")
 integ = d3_tools.verify_source_integrity("/app", before_hashes)
 assert check["valid"] and integ["ok"], (check, integ)

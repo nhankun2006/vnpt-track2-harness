@@ -50,6 +50,11 @@ Khi đề bài yêu cầu rà soát `/app/chia_se/` để phân loại các tệ
 
 ## Validate output
 ```python
+import d3_tools
+
+before_hashes = tools.restore("before")
+if before_hashes is None:
+    raise RuntimeError("Thiếu checkpoint before để đối chiếu dữ liệu gốc")
 check = d3_tools.validate_d3_output("d3.ra-soat-du-lieu-ca-nhan", "/app/output", source_dir="/app/chia_se")
 integ = d3_tools.verify_source_integrity("/app", before_hashes)
 assert check["valid"] and integ["ok"], (check, integ)

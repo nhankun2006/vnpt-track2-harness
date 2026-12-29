@@ -52,6 +52,11 @@ Khi đề bài yêu cầu đọc `/app/logs/` (gồm `.log`, `.log.1`, `.gz`), �
 
 ## Validate output
 ```python
+import d3_tools
+
+before_hashes = tools.restore("before")
+if before_hashes is None:
+    raise RuntimeError("Thiếu checkpoint before để đối chiếu dữ liệu gốc")
 check = d3_tools.validate_d3_output("d3.phan-tich-nhat-ky", "/app/output")
 integ = d3_tools.verify_source_integrity("/app", before_hashes)
 assert check["valid"] and integ["ok"], (check, integ)

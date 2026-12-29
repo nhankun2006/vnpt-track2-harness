@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -133,6 +135,43 @@ class D3ArchitectureTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("Skill not found", bad.stderr)
 
+    def test_guidance_skill_calls_and_cross_turn_validation(self):
+        for family, skill in D3_SKILL_BY_FAMILY.items():
+            with self.subTest(skill=skill), TemporaryDirectory() as tmp:
+                env = {"TEAM_AGENT_WORK": tmp}
+                app = Path(tmp) / "app"
+                app.mkdir()
+                (app / "source.txt").write_text("original")
+                call = re.search(r"tools[.]search_skill[(][^)]*[)]", _d3_system_guidance(family)).group()
+                md = (ROOT / "skills" / skill / "SKILL.md").read_text()
+                snapshot = re.search(r"before = .*\ntools[.]checkpoint.*", md).group()
+                first = run_code_mode(
+                    f"import d3_tools\nassert 'name: {skill}' in {call}\n" + snapshot.replace("/app", str(app)), env)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                block = md.split("## Validate output", 1)[1].split("```python", 1)[1].split("```", 1)[0]
+                # Isolate checkpoint handling from the task-specific output schema.
+                validate = ("import d3_tools\nd3_tools.validate_d3_output = lambda *a, **kw: {'valid': True}\n"
+                            + block.replace("/app", str(app)))
+                second = run_code_mode(validate, env)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                (app / "source.txt").write_text("modified")
+                changed = run_code_mode(validate, env)
+                self.assertNotEqual(changed.returncode, 0)
+                self.assertIn("source.txt", changed.stderr)
+
+    def test_all_public_d3_apis_searchable_with_runtime_signatures(self):
+        for name, func in inspect.getmembers(d3_tools, inspect.isfunction):
+            if name.startswith("_") or func.__module__ != d3_tools.__name__:
+                continue
+            with self.subTest(api=name):
+                api = f"d3_tools.{name}"
+                self.assertIn(api, [hit["name"] for hit in _search_catalog(api)["results"]])
+                entries = _describe_catalog(api, "python_api")["matches"]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["signature"], api + str(inspect.signature(func, eval_str=True)))
+                self.assertEqual(_describe_catalog(f"tools.d3.{name}")["matches"], entries)
+        self.assertFalse(_describe_catalog("d3_tools._parse_catalog_date")["matches"])
+
     def test_d3_tools_and_catalog_examples_execute_in_code_mode(self):
         res = run_code_mode(
             "import d3_tools\n"
@@ -142,16 +181,13 @@ class D3ArchitectureTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "5")
 
-        for name in (
-            "d3_tools.inventory_files",
-            "d3_tools.find_duplicates",
-            "d3_tools.build_visual_sheets",
-            "d3_tools.validate_d3_output",
-        ):
-            with self.subTest(api=name):
-                entry = _describe_catalog(name, "python_api")["matches"][0]
-                res = run_code_mode(entry["example"])
-                self.assertEqual(res.returncode, 0, res.stderr)
+        examples = [
+            _describe_catalog(f"d3_tools.{name}", "python_api")["matches"][0]["example"]
+            for name, func in inspect.getmembers(d3_tools, inspect.isfunction)
+            if not name.startswith("_") and func.__module__ == d3_tools.__name__
+        ]
+        res = run_code_mode("\n".join(examples))
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 class D3PublicCopyAndPerturbationTests(unittest.TestCase):

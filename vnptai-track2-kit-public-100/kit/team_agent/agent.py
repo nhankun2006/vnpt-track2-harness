@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+import inspect
 import json
 import math
 import mimetypes
@@ -23,7 +24,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import oracle_d5
+from team_agent import d3_tools, oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
@@ -137,6 +138,17 @@ TOOLS = [
 ]
 
 CORE_TOOLS = frozenset({'update_plan', 'search', 'describe', 'search_skill', 'execute', 'view_image'})
+
+
+_D3_EXAMPLES = {
+    "inventory_files": "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.inventory_files(d))",
+    "find_duplicates": "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.find_duplicates(d))",
+    "build_visual_sheets": "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.build_visual_sheets([], d))",
+    "validate_d3_output": "import d3_tools\nprint(callable(d3_tools.validate_d3_output))",
+    "aggregate_logs": "import d3_tools\nprint(d3_tools.aggregate_logs([], '2026-01-01', aliases={}, maintenance={}))",
+    "scan_pii_text": "import d3_tools\nprint(d3_tools.scan_pii_text('example', excluded=[]))",
+    "patch_text_unique": "import d3_tools\nprint(d3_tools.patch_text_unique('port=80', r'^(port=)[0-9]+$', 8080))",
+}
 
 
 def _catalog_entries() -> list[dict]:
@@ -268,22 +280,18 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
          'python_api': "tools.search_skill(name='d3_sua_cau_hinh')",
          'example': "print(tools.search_skill(name='d3_sua_cau_hinh')[:200])"},
     ])
-    for api_name, sig, desc, ex in (
-        ('d3_tools.inventory_files', 'root, *, include_hash=True, include_text_probe=False',
-         'Recursively list file metadata, SHA-256 hashes and text/PDF page probes for D3 tasks.',
-         "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.inventory_files(d))"),
-        ('d3_tools.find_duplicates', 'root',
-         'Group byte-identical files by SHA-256 as sorted lists of relative POSIX paths.',
-         "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.find_duplicates(d))"),
-        ('d3_tools.build_visual_sheets', 'paths, out_dir, *, prefix="sheet", items_per_sheet=4, cols=2, max_dim=4096, base_dir=None, page_stack="auto"',
-         'Pack PNG/JPEG and multi-page scanned PDFs into labeled contact sheets for parallel view_image calls.',
-         "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.build_visual_sheets([], d))"),
-        ('d3_tools.validate_d3_output', 'family, output_dir, *, source_dir=None',
-         'Validate D3 output directory schema, invariants, PII leakage and source hash matches.',
-         "import d3_tools\nprint(callable(d3_tools.validate_d3_output))"),
-    ):
-        catalog.append({'kind': 'python_api', 'name': api_name, 'signature': f'{api_name}({sig})',
-                        'description': desc, 'example': ex, 'usage': 'Inside execute via import d3_tools or tools.d3.'})
+    # Derive signatures from the same module shipped to Code Mode.
+    for name, func in inspect.getmembers(d3_tools, inspect.isfunction):
+        if name.startswith("_") or func.__module__ != d3_tools.__name__:
+            continue
+        api = f"d3_tools.{name}"
+        catalog.append({
+            "kind": "python_api", "name": api,
+            "signature": f"{api}{inspect.signature(func, eval_str=True)}",
+            "description": inspect.getdoc(func) or name,
+            "example": _D3_EXAMPLES.get(name, f"import d3_tools, inspect\nprint(inspect.signature({api}))"),
+            "usage": "Inside execute via import d3_tools or tools.d3.",
+        })
     return catalog
 
 
@@ -315,7 +323,14 @@ def _search_catalog(query: str) -> dict:
                 score += inverse_frequency * frequency * (k1 + 1) / (frequency + k1 * (1 - b + b * len(document) / average_length))
         if score:
             ranked.append((score, entry))
+    # A broad single keyword should surface general tools before D3-specific helpers.
+    # Keep all matches, and use normal BM25 ranking for targeted searches.
     ranked.sort(key=lambda item: -item[0])
+    if len(tokens) == 1 and ranked and ranked[0][1]["name"].startswith("d3_tools.") and "d3" not in tokens:
+        for i, (_, entry) in enumerate(ranked[:12]):
+            if entry["kind"] == "tool":
+                ranked.insert(0, ranked.pop(i))
+                break
     results = []
     for _, entry in ranked[:12]:
         match = {'name': entry['name'], 'kind': entry['kind'],
@@ -333,6 +348,8 @@ def _describe_catalog(name: str, kind: str | None = None) -> dict:
     if kind not in (None, 'tool', 'python_api', 'skill'):
         raise ValueError('kind must be tool, python_api or skill')
     name = name.removeprefix('tools.')
+    if name.startswith("d3."):
+        name = "d3_tools." + name.removeprefix("d3.")
     matches = [entry for entry in _catalog_entries() if entry['name'] == name and (kind is None or entry['kind'] == kind)]
     return {'name': name, 'matches': matches,
             'note': 'No matching capability; use search to discover names.' if not matches else 'Python API examples run inside execute.'}
@@ -698,16 +715,16 @@ def _d3_system_guidance(family: str) -> str:
         f"\n[D3 Harness Strategy — {family}]\n"
         f"1. Keep update_plan ultra-brief (1 concise goal, 2-3 short mini-goals; no verbose TODO list).\n"
         f"2. Load the matching skill on demand first: search_skill(name='{skill}') "
-        f"(can be called alongside an initial execute discovery script or via tools.search_skill('{skill}')).\n"
+        f"(can be called alongside an initial execute discovery script or via tools.search_skill(name='{skill}')).\n"
         "3. Work in batch Code Mode (execute) with `import d3_tools` (also exposed as `tools.d3`): "
-        "snapshot source hashes, inspect files/policies/CSV/XLSX/logs/configs in Python, avoid repetitive tool loops.\n"
+        "save the initial hashes with `tools.checkpoint('before', d3_tools.snapshot_tree_hashes('/app'))`, inspect files/policies/CSV/XLSX/logs/configs in Python, avoid repetitive tool loops.\n"
         "4. For PNGs and scanned PDFs, pack them into labeled contact sheets via "
         "`d3_tools.build_visual_sheets(...)` (deduplicate by SHA-256 first where applicable) "
         "and inspect sheets in parallel with `view_image` in 1-2 turns instead of page-by-page.\n"
         "5. Read every actual policy, appendix and image in `/app/files/` and decide rules/parameters yourself.\n"
         "6. Never modify source directories. Before finishing, run "
         f"`d3_tools.validate_d3_output('{family}', '/app/output', ...)` and "
-        "`d3_tools.verify_source_integrity('/app', before_hashes)`, then read back `/app/output/answer.json`."
+        "`d3_tools.verify_source_integrity('/app', tools.restore('before'))`, then read back `/app/output/answer.json`."
     )
 
 
