@@ -39,11 +39,16 @@ class TaskRuntime:
         with tempfile.TemporaryDirectory() as folder:
             helpers = Path(folder) / "helpers.tar.gz"
             with tarfile.open(helpers, "w:gz") as tar:
-                for filename in ("code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
-                                 "oracle_prices.py", "price_shop.py", "warehouse.py",
+                for filename in ("oracle_tra_danh_sach.py", "oracle_trich_cong_van.py",
+                                 "code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
+                                 "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
-                                 "oracle_nhap_kho_theo_giao_hang.py", "d3_files.py",
-                                 *(module_name("d3." + family) + ".py" for family in FAMILIES)):
+                                 "document_viewer.py", "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py",
+                                 "oracle_cong_theo_thang.py", "oracle_tach_thanh_dong.py",
+                                 "oracle_max_theo_nhom.py", "oracle_dien_gia_tri.py",
+                                 "oracle_bang_cong_luong.py", "oracle_duyet_thanh_toan_ncc.py",
+                                 "oracle_duyet_chi_quy.py", "oracle_duyet_don_nghi_phep.py",
+                                 "d3_files.py", *(module_name("d3." + family) + ".py" for family in FAMILIES)):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")
