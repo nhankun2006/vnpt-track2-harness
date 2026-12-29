@@ -37,12 +37,14 @@ class ReceiptTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await oracle.run(module, text, runtime, tool, bad))
         self.assertEqual([c.args[0] for c in tool.await_args_list], ["execute", "view_image", "view_image"])
 
-        first = [1, "072", "07/08/2027", "Ngô Anh", 11000, "Một nghìn đồng", "Thu"]
+        first = [1, "072", "07/08/2027", "Ngô Thanh Anh", 11000, "Một nghìn đồng", "Thu"]
         vision = AsyncMock(side_effect=[json.dumps({"images": [first]}),
+                                        json.dumps({"images": [[1, "Ngô Thành Anh"]]}),
                                         json.dumps({"images": [[1, "Mười nghìn đồng"]]})])
         tool = AsyncMock(side_effect=[(listing, None), ("", "image"), ("", "mask"),
                                       (oracle.SUCCESS + "Receipts verified 1\n", None)])
         self.assertTrue(await oracle.run(module, text, runtime, tool, vision))
+        self.assertIn("Ngô Thành Anh", tool.await_args.args[1]["code"])
         self.assertIn("10000", tool.await_args.args[1]["code"])
         self.assertIn("words-1.png", tool.await_args_list[2].args[1]["path"])
 

@@ -1065,11 +1065,14 @@ class TeamAgent(BaseAgent):
                                                              deadline - time.monotonic())
                     return call["result"], image
 
-                async def transcribe(content, *, review=False):
+                async def transcribe(content, *, review=False, names=False):
                     selected = model
-                    if review:
+                    if review or names:
+                        preferred = "v-flash" if names else "v-pro"
                         allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
-                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == "v-pro"), model)
+                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == preferred), model)
+                        if names and selected == model:
+                            return None
                     record = {"oracle_family": route.family, "model": selected}
                     steps.append(record)
                     await call_model(record, request_model=selected, max_tokens=3072,
