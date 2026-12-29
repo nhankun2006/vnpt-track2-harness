@@ -13,6 +13,17 @@ from types import ModuleType
 from workspace import Workspace
 
 
+AVAILABLE_SKILLS = (
+    'table_manipulate',
+    'batch_processing',
+    'd3_don_thu_muc_chung',
+    'd3_khoi_phuc_sao_luu',
+    'd3_phan_tich_nhat_ky',
+    'd3_ra_soat_du_lieu_ca_nhan',
+    'd3_sua_cau_hinh',
+)
+
+
 def run(helper_path, skill_path, encoded_code, root):
     spec = importlib.util.spec_from_file_location('team_task_tools', helper_path)
     module = importlib.util.module_from_spec(spec)
@@ -20,11 +31,11 @@ def run(helper_path, skill_path, encoded_code, root):
     work = Workspace(root, module)
 
     def search_skill(*, name):
-        if name not in ('table_manipulate', 'batch_processing'):
-            raise ValueError('Skill not found. Available skills: table_manipulate, batch_processing')
+        if name not in AVAILABLE_SKILLS:
+            raise ValueError('Skill not found. Available skills: ' + ', '.join(AVAILABLE_SKILLS))
         path = Path(skill_path)
-        if name == 'batch_processing':
-            path = path.with_name('batch_processing.md') if path.name != 'SKILL.md' else path.parents[1] / name / 'SKILL.md'
+        if name != 'table_manipulate':
+            path = path.with_name(f'{name}.md') if path.name != 'SKILL.md' else path.parents[1] / name / 'SKILL.md'
         return path.read_text(encoding='utf-8')
 
     tools = ModuleType('tools')
@@ -36,6 +47,12 @@ def run(helper_path, skill_path, encoded_code, root):
     tools.search_skill = search_skill
     for name in ('checkpoint', 'restore', 'save_script', 'read_script', 'patch_script', 'run_script', 'batch_html'):
         setattr(tools, name, getattr(work, name))
+    code_dir = str(Path(__file__).resolve().parent)
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    if (Path(code_dir) / 'd3_tools.py').is_file():
+        import d3_tools as _d3_tools
+        tools.d3 = _d3_tools
     sys.modules['tools'] = tools
     source = base64.urlsafe_b64decode(encoded_code).decode('utf-8')
     namespace = {'__name__': '__main__', 'tools': tools, 'search_skill': search_skill,
