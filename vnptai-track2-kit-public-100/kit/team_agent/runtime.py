@@ -41,7 +41,7 @@ class TaskRuntime:
                                  "code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
                                  "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
-                                 "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py"):
+                                 "document_viewer.py", "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")
