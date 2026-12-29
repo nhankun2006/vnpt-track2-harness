@@ -21,6 +21,7 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
+from team_agent import oracle_dieu_chinh_ton_kho
 from team_agent import oracle_interviews, oracle_prices, oracle_sales
 from team_agent.guidance import feedback
 from team_agent.oracle_routes import identify
@@ -784,6 +785,44 @@ class TeamAgent(BaseAgent):
         except Exception as exc:
             return f"Tool failed ({type(exc).__name__}): {exc}", None
 
+    async def _warehouse(self, module, paths, instruction, environment, deadline, steps, call_model, family):
+        if not {"requests", "bs4", "pypdf"}.issubset(self._runtime.libraries):
+            return False
+
+        async def tool(name, args):
+            call = {"id": f"warehouse_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+            steps.append({"started_at": _timestamp(), "oracle_family": family, "tool_calls": [call]})
+            call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                     deadline - time.monotonic())
+            return call["result"], image
+
+        vision = {}
+        if paths:
+            content = [{"type": "text", "text": module.PROMPT}]
+            for path in paths:
+                _, image = await tool("view_image", {"path": path})
+                if not image:
+                    return False
+                content.append({"type": "image_url", "image_url": {"url": image}})
+            record = {}
+            steps.append(record)
+            await call_model(record, messages=[{"role": "user", "content": content}], max_tokens=3072)
+            text = record["content"] or ""
+            try:
+                vision, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+            except ValueError:
+                return False
+        name = module.__name__.split(".")[-1]
+        code = f"import warehouse, {name}\nwarehouse.run({name}, {instruction!r}, {vision!r})"
+        if len(code) > 12000:
+            return False
+        result, _ = await tool("execute", {"code": code})
+        if result.startswith("exit_code: 0\nstdout:\nWarehouse preflight declined:"):
+            return False
+        if not result.startswith("exit_code: 0\nstdout:\nWarehouse verified"):
+            raise RuntimeError("Unconfirmed warehouse update. Inspect documents before retrying.")
+        return True
+
     async def _run_prices(self, instruction, route, environment, deadline, steps, call_model):
         task = oracle_prices.recognize(instruction)
         if not task or not {"pypdf", "bs4", "requests"}.issubset(self._runtime.libraries):
@@ -941,6 +980,12 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family == "d1.dieu-chinh-ton-kho":
+                spec = oracle_dieu_chinh_ton_kho.inputs(instruction)
+                if spec and await self._warehouse(
+                        oracle_dieu_chinh_ton_kho, [spec[-1]] if spec[-1].endswith(".png") else [],
+                        instruction, environment, deadline, steps, call_model, route.family):
+                    return
             if route and route.family == "d1.cap-nhat-gia-hang-loat":
                 if await self._run_prices(instruction, route, environment, deadline, steps, call_model):
                     return

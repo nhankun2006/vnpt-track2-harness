@@ -38,7 +38,8 @@ class TaskRuntime:
             helpers = Path(folder) / "helpers.tar.gz"
             with tarfile.open(helpers, "w:gz") as tar:
                 for filename in ("code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
-                                 "oracle_prices.py", "price_shop.py"):
+                                 "oracle_prices.py", "price_shop.py", "warehouse.py",
+                                 "oracle_dieu_chinh_ton_kho.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")
