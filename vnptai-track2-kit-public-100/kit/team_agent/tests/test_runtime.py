@@ -49,6 +49,8 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("exit_code: 0", await evaluate("""
 import tools
 from tools import checkpoint
+from oracle_interviews import solve
+assert solve({}, 2) == {}
 assert 'batch_html' in tools.search_skill(name='batch_processing')
 checkpoint('partial', {'rows': 4})
 tools.save_script('calc', "value = tools.restore('partial')['rows'] * 2")

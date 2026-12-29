@@ -37,7 +37,7 @@ class TaskRuntime:
         with tempfile.TemporaryDirectory() as folder:
             helpers = Path(folder) / "helpers.tar.gz"
             with tarfile.open(helpers, "w:gz") as tar:
-                for filename in ("code_mode.py", "task_tools.py", "workspace.py"):
+                for filename in ("code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")

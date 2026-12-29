@@ -15,6 +15,12 @@ Gói nén trong `.task-runtime/` chỉ dùng ở máy local và được Git b�
 
 Để dựng image harness, dùng `docker build --platform linux/amd64 -t track2-harness:local .` từ `kit/`. Docker tự tạo gói dependency từ file khóa phiên bản và chỉ copy mã harness với các file cần thiết. Không đưa file môi trường hoặc dữ liệu task vào image. Khi chuẩn bị ZIP nộp, kèm cả build_runtime.py, task-requirements.txt và Dockerfile.dockerignore cùng các file BTC yêu cầu.
 
+## D5 xếp lịch phỏng vấn
+
+Với đề có hộp thư tuyển dụng, quy chế PDF, lịch XLSX và thông báo PNG, agent dùng một lượt model đọc ảnh rồi gọi `oracle_interviews.run` qua Code Mode. Cần gói offline ở trên cho `openpyxl`, `pypdf`, `requests` và `bs4`. Solver xác thực thư, tối ưu lịch theo quy chế, ghi hai tệp JSON và đối chiếu thư đã gửi sau mỗi lần POST. Nếu hộp thư có phản hồi mâu thuẫn, solver dừng để tránh gửi trùng.
+
+Test `test_oracle_interviews.py` dùng tệp example, hộp thư giả lập và dữ liệu ảnh được chép sẵn trong test. Cần chạy benchmark riêng để kiểm tra khả năng đọc ảnh của model và giao diện mail của BTC.
+
 ## Trajectory
 
 Các lượt chạy mới ghi `agent/trajectory.json` theo ATIF để Harbor View đọc trực tiếp. Nội dung mỗi response nằm trong `message` (tool call trong `tool_calls`), response ID nằm trong `steps[].extra.response_id`. Thời gian và thông tin chẩn đoán nằm trong `extra`; usage của model nằm trong `metrics`. Advisor được hiển thị như bước riêng và giữ response ID cùng nội dung gốc trong `extra`. Khi gọi model thất bại, trường `error` ghi loại lỗi, mã HTTP và `retry_after` nếu có; lỗi vẫn được chuyển cho Harbor xử lý. Trajectory của những lượt chạy cũ không có các trường mới này.
@@ -76,8 +82,7 @@ Mở job trên `http://127.0.0.1:8081`. Công cụ không tự theo dõi các jo
 
 ## Chạy test từ thư mục kit
 
-Sau khi cài kit, cài thêm pandas vào môi trường test bằng `uv`. Test ví dụ trong
-skill chạy bằng chính Python của bộ test và sẽ báo lỗi nếu thiếu pandas.
+Sau khi cài kit, cài các thư viện của task vào môi trường test bằng `uv` để chạy cả test bảng và D5.
 Container của từng task có môi trường Python riêng.
 
 ```bash

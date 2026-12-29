@@ -21,7 +21,7 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
-from team_agent import oracle_sales
+from team_agent import oracle_interviews, oracle_sales
 from team_agent.guidance import feedback
 from team_agent.runtime import SKILLS, TaskRuntime
 from team_agent.trajectory import to_atif
@@ -610,9 +610,6 @@ def _oracle_code(instruction):
         if questions:
             source = Path(oracle_sales.__file__).read_text(encoding="utf-8")
             return source + f"\nrun({questions!r})"
-    elif all(name in instruction for name in ("quy_che_phong_van.pdf", "lich_trong.xlsx", "lich_phong_van.json")):
-        # D5 stays on the normal agent until the scheduler is implemented (issue #2).
-        return None
     return None
 
 
@@ -879,6 +876,33 @@ class TeamAgent(BaseAgent):
                 self._save(steps, secret)
 
         try:
+            if oracle_interviews.matches(instruction):
+                image_call = {"id": "interview_notice", "name": "view_image",
+                              "arguments": json.dumps({"path": oracle_interviews.NOTICE})}
+                steps.append({"started_at": _timestamp(), "tool_calls": [image_call],
+                              "runtime": {"bundled": self._runtime.bundled, "imports": self._runtime.libraries}})
+                image_call["result"], image = await self._tool(
+                    "view_image", image_call["arguments"], environment, deadline - time.monotonic())
+                if not image:
+                    raise RuntimeError("Could not read interview calendar image")
+                record = {}
+                steps.append(record)
+                await call_model(record, messages=[{"role": "user", "content": [
+                    {"type": "text", "text": oracle_interviews.NOTICE_PROMPT},
+                    {"type": "image_url", "image_url": {"url": image}},
+                ]}], max_tokens=512)
+                # Model output is data only. Never fall back to free-form sends after a partial run.
+                transcription = record["content"] or ""
+                oracle_interviews.read_notice(transcription)
+                code = f"from oracle_interviews import run\nrun({transcription!r})"
+                call = {"id": "oracle_interviews", "name": "execute", "arguments": json.dumps({"code": code})}
+                steps.append({"started_at": _timestamp(), "tool_calls": [call]})
+                result, _ = await self._tool("execute", call["arguments"], environment, deadline - time.monotonic())
+                call["result"] = result
+                if not result.startswith("exit_code: 0\n") or "Interviews verified:" not in result:
+                    raise RuntimeError("Interview solver failed, check the execute result before retrying")
+                return
+
             code = _oracle_code(instruction)
             if code:
                 call = {"id": "oracle_sales", "name": "execute", "arguments": json.dumps({"code": code})}
