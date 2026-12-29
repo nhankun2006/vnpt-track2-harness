@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from team_agent.task_tools import inspect_document, verify
+from team_agent.task_tools import read_file, verify
 
 
 class TaskToolsTests(unittest.TestCase):
@@ -62,16 +62,16 @@ class TaskToolsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'long.txt'
             path.write_text('a' * 7000, encoding='utf-8')
-            first = inspect_document({'path': str(path)})
+            first = read_file({'path': str(path)})
             self.assertEqual(len(first['text']), 6000)
             self.assertTrue(first['truncated'])
-            second = inspect_document({'path': str(path), 'char_offset': first['next_char_offset']})
+            second = read_file({'path': str(path), 'char_offset': first['next_char_offset']})
             self.assertEqual(second['text'], 'a' * 1000)
             self.assertFalse(second['truncated'])
 
     def test_pdf_reports_all_pages_and_reads_d1_second_page(self):
         path = Path(__file__).resolve().parents[2] / 'tasks/examples/d1.tra-cuu-doanh-so.s0001/environment/files/quy_uoc_bao_cao_doanh_so.pdf'
-        first = inspect_document({'path': str(path)})
+        first = read_file({'path': str(path)})
         self.assertEqual(first['total_pages'], 2)
         self.assertEqual(first['offset'], 0)
         self.assertEqual(first['next_page_offset'], 1)
@@ -81,23 +81,23 @@ class TaskToolsTests(unittest.TestCase):
         self.assertIn('Điều 7', first['next_pages_preview'][0]['text'])
         self.assertIn('Nội bộ', first['next_pages_preview'][0]['text'])
         self.assertIsNone(first['next_preview_offset'])
-        second = inspect_document({'path': str(path), 'offset': first['next_page_offset']})
+        second = read_file({'path': str(path), 'offset': first['next_page_offset']})
         self.assertIn('Điều 7', second['text'])
         self.assertIn('Nội bộ', second['text'])
         self.assertIsNone(second['next_page_offset'])
         with self.assertRaisesRegex(ValueError, 'out of range'):
-            inspect_document({'path': str(path), 'offset': 2})
+            read_file({'path': str(path), 'offset': 2})
 
     def test_pdf_long_page_tracks_character_and_page_offsets_separately(self):
         def run(command, **kwargs):
             text = 'Pages: 2\n' if command[0] == 'pdfinfo' else 'a' * 7000
             return SimpleNamespace(returncode=0, stdout=text, stderr='')
         with patch('team_agent.task_tools.subprocess.run', side_effect=run):
-            first = inspect_document({'path': '/tmp/example.pdf'})
+            first = read_file({'path': '/tmp/example.pdf'})
             self.assertTrue(first['truncated'])
             self.assertEqual(first['next_char_offset'], 6000)
             self.assertEqual(first['next_page_offset'], 1)
-            rest = inspect_document({'path': '/tmp/example.pdf', 'offset': 0, 'char_offset': 6000})
+            rest = read_file({'path': '/tmp/example.pdf', 'offset': 0, 'char_offset': 6000})
             self.assertEqual(len(rest['text']), 1000)
             self.assertFalse(rest['truncated'])
             self.assertEqual(rest['next_page_offset'], 1)
@@ -106,7 +106,7 @@ class TaskToolsTests(unittest.TestCase):
         def run(command, **kwargs):
             return SimpleNamespace(returncode=0, stdout='Pages: 1\n' if command[0] == 'pdfinfo' else '\f', stderr='')
         with patch('team_agent.task_tools.subprocess.run', side_effect=run):
-            result = inspect_document({'path': '/tmp/scanned.pdf'})
+            result = read_file({'path': '/tmp/scanned.pdf'})
             self.assertIn('rendered image', result['warning'])
 
     def test_pdf_preview_pagination_and_scanned_page_warning(self):
@@ -119,19 +119,19 @@ class TaskToolsTests(unittest.TestCase):
                 text = ''.join(('' if n == 3 else f'Page {n}. Next sentence. Third.') + '\f' for n in range(first, last + 1))
             return SimpleNamespace(returncode=0, stdout=text, stderr='')
         with patch('team_agent.task_tools.subprocess.run', side_effect=run):
-            first = inspect_document({'path': '/tmp/many.pdf'})
+            first = read_file({'path': '/tmp/many.pdf'})
             self.assertEqual(len(first['next_pages_preview']), 30)
             self.assertEqual(first['next_preview_offset'], 31)
             self.assertIn('warning', first['next_pages_preview'][1])
             self.assertNotIn('Third', first['next_pages_preview'][0]['text'])
-            rest = inspect_document({'path': '/tmp/many.pdf', 'preview_offset': first['next_preview_offset']})
+            rest = read_file({'path': '/tmp/many.pdf', 'preview_offset': first['next_preview_offset']})
             self.assertEqual([p['offset'] for p in rest['next_pages_preview']], [31, 32, 33, 34])
             self.assertIsNone(rest['next_preview_offset'])
 
     def test_xlsx_fixture_reads_sheet_and_rows_without_external_packages(self):
         path = Path(__file__).resolve().parents[2] / 'tasks/examples/d2.tra-nhieu-ma.s0004/environment/files/data.xlsx'
-        self.assertIn('Sheet1', inspect_document({'path': str(path)})['sheets'])
-        result = inspect_document({'path': str(path), 'sheet': 'Sheet1', 'offset': 4, 'count': 2})
+        self.assertIn('Sheet1', read_file({'path': str(path)})['sheets'])
+        result = read_file({'path': str(path), 'sheet': 'Sheet1', 'offset': 4, 'count': 2})
         rows = json.loads(result['text'])
         self.assertEqual([row['row'] for row in rows], [5, 6])
         self.assertIn('C5', rows[0]['cells'])

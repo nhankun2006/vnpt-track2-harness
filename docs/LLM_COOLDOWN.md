@@ -1,7 +1,29 @@
-# Điều phối thời điểm gọi LLM
+# Điều phối request LLM
 
-Mỗi `TeamAgent` giữ thời điểm được gọi tiếp theo trong bộ nhớ của agent đó. Các request của cùng agent bắt đầu cách nhau ít nhất 8 giây; không tạo file khóa hoặc trạng thái cooldown trên host. Các tiến trình hoặc agent khác không chia sẻ trạng thái này, vì vậy có thể vẫn gặp HTTP 429 khi chạy đồng thời. Giảm số lượt song song bằng `-n 1` nếu cần.
+Mỗi attempt dùng một bộ đếm trong RAM cho agent chính, Advisor và retry. Các giá trị
+trong `team_agent/agent.py` là mức thử nghiệm dựa trên log D1. Gateway chưa công bố
+quota qua các response 429 đã quan sát. Không có bộ đếm chung giữa các attempt hay worker.
 
-Khi gateway trả 429, agent ghi thông tin giới hạn vào trajectory và chuyển lỗi ra ngoài, không tự retry request. SDK cũng được cấu hình không retry. CLI `track2` của BTC vẫn có thể chạy lại trial tối đa hai lần đối với lỗi gateway đủ điều kiện. Không sửa CLI hoặc cấu hình chuẩn của BTC để thay đổi cơ chế này.
+- `LLM_REQUEST_INTERVAL = 12` giây giữa các lần bắt đầu gửi.
+- `LLM_RPM = 5` lần gửi trong cửa sổ trượt 60 giây, kể cả request bị từ chối.
+- `LLM_TPM = 60000` token trong cùng cửa sổ. Trước khi gửi, ước lượng prompt từ
+  kích thước UTF-8 của request, khoảng 3 byte/token, cộng dự phòng cho ảnh và
+  `max_tokens`. Khi có usage, thay dự toán bằng input + output thực tế. Mỗi 429
+  không có usage tính 0 token. Nếu một request tự nó vượt ngân sách, chờ cửa sổ
+  trống rồi gửi riêng. Đây là điều tiết theo ước lượng, có thể vượt quota thực.
 
-`LLM_REQUEST_INTERVAL`, `LLM_RATE_LIMIT_RETRIES` và `LLM_BACKOFF_BASE` nằm trong `vnptai-track2-kit-public-100/kit/team_agent/agent.py`; `LLM_RATE_LIMIT_RETRIES` hiện bằng 0. Thời gian chờ nằm trong deadline của task. Test mock không thay thế việc chạy task thật để đo tỉ lệ 429.
+Chỉ gửi khi đủ cả ba điều kiện và hết cooldown. Trajectory ghi `request_budget`
+ở mỗi lần kiểm tra với số request và token trước đó, dự toán mới và thời gian
+cần chờ. Một lần gửi có thể có nhiều lần kiểm tra.
+
+## Khi gateway trả 429
+
+Ưu tiên `retry-after-ms` hoặc `Retry-After`. Nếu thiếu, chờ sang phút kế tiếp
+theo HTTP `Date` của gateway cộng 1–2 giây. Dùng đồng hồ local khi không đọc được
+`Date`. Luôn giữ mức backoff tối thiểu 5 rồi 10 giây cộng jitter. Ví dụ bị chặn
+lúc 11h10m39s thì chờ khoảng 22–23 giây hoặc lâu hơn nếu cửa sổ RPM/TPM còn đầy.
+
+Agent chính retry cùng request tối đa 2 lần nếu deadline cho phép. Advisor không
+retry nhưng vẫn cập nhật cooldown chung. SDK tắt retry. Khi hết lượt hoặc thiếu
+thời gian chờ, harness trả lỗi cho Harbor. CLI `track2` vẫn có thể chạy lại trial
+tối đa hai lần với lỗi gateway đủ điều kiện. Không thay đổi cấu hình CLI của BTC.

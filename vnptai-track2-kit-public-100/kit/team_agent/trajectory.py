@@ -53,19 +53,6 @@ def to_atif(steps, *, agent_name, agent_version, model_name=None, plan=None, cre
             if advisor.get('started_at'):
                 advisor_step['timestamp'] = advisor['started_at']
             rendered.append(advisor_step)
-        verification = entry.get('batch_verification')
-        if verification:
-            text = verification.get('content')
-            if not isinstance(text, str):
-                text = verification.get('feedback') or ''
-            message = 'Batch verifier — ' + str(verification.get('decision', 'pending')) + '\n\n' + text
-            if verification.get('error'):
-                message += '\nVerifier error:\n' + json.dumps(verification['error'], ensure_ascii=False, indent=2)
-            verifier_step = {'step_id': len(rendered) + 1, 'source': 'agent', 'message': message,
-                             'extra': {'kind': 'batch_verification', **verification}}
-            if verification.get('started_at'):
-                verifier_step['timestamp'] = verification['started_at']
-            rendered.append(verifier_step)
     if not rendered:
         rendered.append({'step_id': 1, 'source': 'system', 'message': 'Waiting for the first model response.'})
     return {'schema_version': 'ATIF-v1.8',

@@ -9,6 +9,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -45,7 +46,7 @@ def _pdf_page_preview(text):
     return result
 
 
-def inspect_document(args):
+def read_file(args):
     path = Path(args['path'])
     offset = int(args.get('offset', 0))
     count = int(args.get('count', 30))
@@ -323,13 +324,13 @@ def _plain_html(root, resolve):
     return '\n'.join(line for line in (' '.join(line.split()) for line in ''.join(parts).splitlines()) if line)
 
 
-def _plain_page(text, args, source, status, title):
+def _plain_page(text, args, source, status, title, table_count):
     start = int(args.get('char_offset', 0))
     if start < 0:
         raise ValueError('char_offset must be nonnegative')
     start = min(start, len(text))
     result = {'source': source[:200], 'status': status, 'title': title, 'section': 'content',
-              'char_offset': start, 'text': '', 'next_char_offset': None,
+              'char_offset': start, 'text': '', 'next_char_offset': None, 'table_count': table_count,
               'note': 'Static HTML; no JavaScript or CSS visibility. Text and links only.'}
     low, high = start, min(len(text), start + LIMIT)
     while low < high:
@@ -363,8 +364,8 @@ def inspect_html(args):
     path = args.get('path')
     if bool(source) == bool(path):
         raise ValueError('provide exactly one of url or path')
-    section = args.get('section', 'content')
-    if section not in ('content', 'overview', 'headings', 'text', 'links', 'forms', 'tables', 'rows'):
+    section = args.get('section', 'content' if 'char_offset' in args else 'snapshot')
+    if section not in ('snapshot', 'content', 'overview', 'headings', 'text', 'links', 'forms', 'tables', 'rows'):
         raise ValueError('invalid section')
     offset, count = int(args.get('offset', 0)), int(args.get('count', 20))
     if offset < 0 or not 1 <= count <= 100:
@@ -406,49 +407,56 @@ def inspect_html(args):
     resolve = lambda value: urllib.parse.urljoin(base_url, value or '')
     title_node = next(_nodes(root, {'title'}), None)
     title = _html_text(title_node)[:120] if title_node else ''
+    tables = list(_nodes(root, {'table'}, {'script', 'style', 'template', 'noscript'}))
     if section == 'content':
-        return _plain_page(_plain_html(root, resolve), args, source or str(path), status, title)
-    tables = list(_nodes(root, {'table'}))
+        return _plain_page(_plain_html(root, resolve), args, source or str(path), status, title, len(tables))
+
+    # Keep complete values in the private snapshot, bound only inline previews.
+    full = section == 'snapshot'
+
+    def clip(value, limit):
+        return value if full else value[:limit]
 
     def table_info(index, table):
         caption = next(_nodes(table, {'caption'}, {'table'}), None)
         rows = list(_nodes(table, {'tr'}, {'table'}))
         headers = []
         if rows:
-            headers = [_html_text(cell)[:100] for cell in _nodes(rows[0], {'th'}, {'table', 'td', 'th'})][:20]
-        return {'index': index, 'id': (table.attrs.get('id') or '')[:160],
-                'caption': _html_text(caption)[:200] if caption else '', 'row_count': len(rows), 'headers': headers}
+            headers = [_html_text(cell) for cell in _nodes(rows[0], {'th'}, {'table', 'td', 'th'})]
+        return {'index': index, 'id': clip(table.attrs.get('id') or '', 160),
+                'caption': clip(_html_text(caption), 200) if caption else '', 'row_count': len(rows),
+                'headers': headers if full else [h[:100] for h in headers[:20]],
+                'headers_truncated': not full and (len(headers) > 20 or any(len(h) > 100 for h in headers))}
 
-    def records():
+    def records(section, index=None):
         if section in ('overview', 'headings'):
             for node in _nodes(root, {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}, {'script', 'style', 'template', 'noscript'}):
-                yield {'kind': 'heading', 'level': int(node.tag[1]), 'text': _html_text(node)[:300]}
+                yield {'kind': 'heading', 'level': int(node.tag[1]), 'text': clip(_html_text(node), 300)}
         if section in ('overview', 'text'):
             for node in _nodes(root, {'p', 'li'}, {'script', 'style', 'template', 'noscript', 'table'}):
                 text = _html_text(node)
                 if text:
-                    yield {'kind': 'text', 'tag': node.tag, 'text': text[:300]}
+                    yield {'kind': 'text', 'tag': node.tag, 'text': clip(text, 300)}
         if section in ('overview', 'forms'):
             for index, form in enumerate(_nodes(root, {'form'})):
                 controls = []
                 for control in _nodes(form, {'input', 'select', 'textarea', 'button'}, {'form'}):
                     attrs = control.attrs
-                    controls.append({'tag': control.tag, 'type': (attrs.get('type') or '')[:80],
-                                     'name': (attrs.get('name') or '')[:160], 'id': (attrs.get('id') or '')[:160],
-                                     'value': ('[redacted]' if (attrs.get('type') or '').lower() == 'password' else (attrs.get('value') or _html_text(control))[:160]),
+                    controls.append({'tag': control.tag, 'type': clip((attrs.get('type') or ''), 80),
+                                     'name': clip((attrs.get('name') or ''), 160), 'id': clip((attrs.get('id') or ''), 160),
+                                     'value': ('[redacted]' if (attrs.get('type') or '').lower() == 'password' else clip((attrs.get('value') or _html_text(control)), 160)),
                                      'checked': 'checked' in attrs, 'disabled': 'disabled' in attrs})
-                yield {'kind': 'form', 'index': index, 'method': (form.attrs.get('method') or 'get').upper()[:20],
-                       'action': resolve(form.attrs.get('action'))[:500], 'controls': controls[:12],
-                       'controls_total': len(controls), 'controls_truncated': len(controls) > 12}
+                yield {'kind': 'form', 'index': index, 'method': clip((form.attrs.get('method') or 'get').upper(), 20),
+                       'action': clip(resolve(form.attrs.get('action')), 500), 'controls': clip(controls, 12),
+                       'controls_total': len(controls), 'controls_truncated': not full and len(controls) > 12}
         if section in ('overview', 'tables'):
             for index, table in enumerate(tables):
                 yield {'kind': 'table', **table_info(index, table)}
         if section in ('overview', 'links'):
             for node in _nodes(root, {'a'}, {'script', 'style', 'template', 'noscript'}):
                 if 'href' in node.attrs:
-                    yield {'kind': 'link', 'text': _html_text(node)[:300], 'href': resolve(node.attrs['href'])[:500]}
+                    yield {'kind': 'link', 'text': clip(_html_text(node), 300), 'href': clip(resolve(node.attrs['href']), 500)}
         if section == 'rows':
-            index = args.get('table_index')
             if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(tables):
                 raise ValueError('rows requires a valid zero-based table_index; list tables first')
             for row_index, row in enumerate(_nodes(tables[index], {'tr'}, {'table'})):
@@ -465,16 +473,62 @@ def inspect_html(args):
                                   'links': [{'text': _html_text(link), 'href': resolve(link.attrs['href'])}
                                             for link in _nodes(cell, {'a'}, {'table'}) if 'href' in link.attrs]}
                                  for cell, text in zip(cells, texts)]}
-    all_records = list(records())
+    if full:
+        page = {'source': source or str(path), 'status': status, 'title': title,
+                'content': _plain_html(root, resolve)}
+        for key in ('headings', 'text', 'links', 'forms', 'tables'):
+            page[key] = list(records(key))
+        for table in page['tables']:
+            table['rows'] = list(records('rows', table['index']))
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='page-',
+                                         suffix='.json', delete=False) as stream:
+            try:
+                json.dump(page, stream, ensure_ascii=False, separators=(',', ':'))
+            except Exception:
+                Path(stream.name).unlink(missing_ok=True)
+                raise
+        summary = {'section': 'snapshot', 'output_path': stream.name, 'status': status,
+                   'title': title, 'table_count': len(tables), 'tables': [],
+                   'link_count': len(page['links']), 'form_count': len(page['forms']),
+                   'tables_truncated': False}
+        for table in page['tables']:
+            headers = table['headers']
+            item = {'index': table['index'], 'row_count': table['row_count'],
+                    'headers': [h[:100] for h in headers[:20]]}
+            item['headers_truncated'] = item['headers'] != headers
+            summary['tables'].append(item)
+            if len(json.dumps(summary)) > LIMIT:
+                summary['tables'].pop()
+                summary['tables_truncated'] = True
+                break
+        # Show short navigation text on non-table pages only.
+        if not tables:
+            summary['text'] = page['content'][:300]
+            summary['text_truncated'] = len(page['content']) > 300
+        return summary
+
+    all_records = list(records(section, args.get('table_index')))
     if output_path:
         destination = Path(output_path)
         if path and destination.resolve() == Path(path).resolve():
             raise ValueError('output_path must not overwrite the input HTML')
+        index = args['table_index']
+        info = table_info(index, tables[index])
+        summary = {'source': (source or str(path))[:200], 'status': status, 'section': section,
+                   'table_index': index, 'headers': info['headers'], 'row_count': info['row_count'],
+                   'total': len(all_records), 'exported_count': len(all_records), 'output_path': output_path,
+                   'headers_truncated': info['headers_truncated']}
+        while len(json.dumps(summary)) > LIMIT and summary['headers']:
+            summary['headers'].pop()
+            summary['headers_truncated'] = True
+        if len(json.dumps(summary)) > LIMIT:
+            raise ValueError('Use a shorter output_path for the export summary')
         # Avoid accidentally replacing a task input or an earlier deliverable.
         with destination.open('x', encoding='utf-8') as stream:
             json.dump({'source': source or str(path), 'table_index': args['table_index'],
                        'filter_text': filter_text, 'filter_column': filter_column,
                        'total': len(all_records), 'items': all_records}, stream, ensure_ascii=False)
+        return summary
     if section == 'rows':
         for row in all_records:
             cells = row['cells']
@@ -491,9 +545,6 @@ def inspect_html(args):
     result = {'source': (source or str(path))[:200], 'status': status, 'title': title, 'section': section,
               'offset': offset, 'total': len(all_records), 'items': [], 'next_offset': None,
               'note': 'Static HTML only; no JavaScript, CSS visibility, or automatic web pagination. Text and fields may be truncated.'}
-    if output_path:
-        result['output_path'] = output_path[:200]
-        result['exported_count'] = len(all_records)
     for item in all_records[offset:offset + count]:
         result['items'].append(item)
         result['next_offset'] = offset + len(result['items']) if offset + len(result['items']) < len(all_records) else None
@@ -509,7 +560,7 @@ def inspect_html(args):
 def main():
     try:
         payload = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode())
-        output = {'inspect_document': inspect_document, 'inspect_html': inspect_html, 'verify_evidence': verify}[payload['operation']](payload['args'])
+        output = {'read_file': read_file, 'inspect_html': inspect_html, 'verify_evidence': verify}[payload['operation']](payload['args'])
         print(json.dumps(output, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({'error': type(exc).__name__, 'message': str(exc)[:500]}, ensure_ascii=False))

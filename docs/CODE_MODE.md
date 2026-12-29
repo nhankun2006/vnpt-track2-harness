@@ -3,7 +3,12 @@
 Code mode cung cấp `search`, `describe` và `execute`, lấy ý tưởng từ cách khám phá và
 thực thi của Cloudflare Code Mode. Đây là implementation Python cục bộ của harness,
 không sử dụng Cloudflare Workers, không có cùng sandbox hay toàn bộ tính năng của Cloudflare.
-Các tool khác của harness vẫn được cung cấp riêng.
+Lượt đầu chỉ gửi schema `update_plan`. Sau khi có kế hoạch, agent thấy thêm
+`search`, `describe`, `search_skill` và `execute`. Tìm kiếm trả danh sách ngắn.
+Khi `describe` có kết quả loại `tool`, harness thêm schema tương ứng từ lượt sau
+đến hết attempt. Ví dụ `{"name":"inspect_html","kind":"tool"}` mở lời gọi trực tiếp.
+Chọn `kind="python_api"` để dùng trong code mà không thêm schema tool.
+Việc chọn schema chỉ điều khiển danh sách gửi model, không phân quyền thực thi.
 
 `search` dùng BM25 để xếp hạng từ khóa trong danh mục cục bộ gồm các tool của harness, các Python
 API được `execute` cung cấp và metadata của skill. Ví dụ `{"query":"table skill"}`
@@ -21,31 +26,38 @@ Trong `execute`, namespace `tools` được inject sẵn; **không import các h
 Các hàm nhận tham số keyword tương ứng với tool gốc:
 
 - `tools.inspect_html(**kwargs)`: kết quả như tool `inspect_html`, bao gồm giới hạn preview.
-- `tools.inspect_document(**kwargs)`: kết quả như tool `inspect_document`.
+- `tools.read_file(**kwargs)`: kết quả như tool `read_file`.
 - `tools.verify_evidence(**kwargs)`: kết quả như tool `verify_evidence`.
 - `tools.search_skill(name='table_manipulate')`: trả text hướng dẫn skill trong cùng
   lượt execute; tên khác báo lỗi. Model cũng có thể gọi tool `search_skill` riêng.
 
-Ví dụ sau khi xác định nguồn và bảng, dùng một lượt `execute` để export và xử lý:
+Với HTML tĩnh, đọc một lần và giữ file tạm cho các lượt tiếp theo.
+
+```python
+meta = tools.inspect_html(path='/tmp/orders.html')
+print(meta['output_path'], meta['tables'])
+```
+
+Thay đường dẫn bên dưới bằng `output_path` vừa nhận. Ví dụ giả định bảng đầu tiên
+có một hàng tiêu đề và cột `status`. Nếu đã biết schema, gộp hai đoạn trong cùng
+`execute` và dùng trực tiếp `meta['output_path']` thay cho đường dẫn minh họa.
 
 ```python
 import json
-import tempfile
-from pathlib import Path
+import pandas as pd
 
-with tempfile.TemporaryDirectory() as folder:
-    output = str(Path(folder) / 'rows.json')
-    tables = tools.inspect_html(path='/tmp/orders.html', section='tables')
-    summary = tools.inspect_html(path='/tmp/orders.html', section='rows',
-                                 table_index=tables['items'][0]['index'], output_path=output)
-    with open(output, encoding='utf-8') as f:
-        data = json.load(f)
-    rows = data['items']
-    assert len(rows) == data['total'] == summary['exported_count']
-    print({'headers': [cell['text'] for cell in rows[0]['cells']], 'rows': len(rows) - 1})
+with open('/tmp/page-example.json', encoding='utf-8') as f:
+    table = json.load(f)['tables'][0]
+rows = table['rows']
+assert len(rows) == table['row_count']
+df = pd.DataFrame([[c['text'] for c in r['cells']] for r in rows[1:]],
+                  columns=table['headers'], dtype='string')
+state = 'done'
+selected = df.query('status == @state', engine='python')
+print(dict(total=len(df), matched=len(selected)))
 ```
 
-Đọc skill `table_manipulate` để biết cách kiểm tra và xử lý dữ liệu; pandas là tùy chọn.
+Đọc skill `table_manipulate` để biết cách chuyển JSON sang pandas DataFrame và xử lý các câu hỏi liên quan trong code mode. Nếu pandas không có và không thể cài theo quy định task, dùng thư viện chuẩn.
 Gom các câu hỏi dùng chung nguồn trong cùng một lượt thực thi khi phù hợp.
 
 Có thể import Python standard library hoặc package đã cài, kể cả pandas nếu có. Chỉ

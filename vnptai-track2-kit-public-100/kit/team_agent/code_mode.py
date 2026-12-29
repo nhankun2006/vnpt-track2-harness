@@ -17,8 +17,8 @@ def main():
     def inspect_html(**kwargs):
         return module.inspect_html(kwargs)
 
-    def inspect_document(**kwargs):
-        return module.inspect_document(kwargs)
+    def read_file(**kwargs):
+        return module.read_file(kwargs)
 
     def verify_evidence(**kwargs):
         return module.verify(kwargs)
@@ -30,9 +30,9 @@ def main():
 
     source = base64.urlsafe_b64decode(encoded_code).decode('utf-8')
     namespace = {'__name__': '__main__', 'inspect_html': inspect_html,
-                 'inspect_document': inspect_document, 'verify_evidence': verify_evidence,
+                 'read_file': read_file, 'verify_evidence': verify_evidence,
                  'search_skill': search_skill,
-                 'tools': SimpleNamespace(inspect_html=inspect_html, inspect_document=inspect_document,
+                 'tools': SimpleNamespace(inspect_html=inspect_html, read_file=read_file,
                                           verify_evidence=verify_evidence,
                                           search_skill=search_skill)}
     exec(compile(source, '<execute>', 'exec'), namespace)
