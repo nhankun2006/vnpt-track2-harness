@@ -23,6 +23,7 @@ from openai import AsyncOpenAI
 
 from team_agent import oracle_interviews, oracle_sales
 from team_agent.guidance import feedback
+from team_agent.oracle_routes import identify
 from team_agent.runtime import SKILLS, TaskRuntime
 from team_agent.trajectory import to_atif
 
@@ -903,6 +904,12 @@ class TeamAgent(BaseAgent):
                     raise RuntimeError("Interview solver failed, check the execute result before retrying")
                 return
 
+            route = identify(instruction)
+            if route:
+                messages[0]["content"] += (
+                    "\nSuggested strategy, subject to the task instructions and current documents: "
+                    + route.strategy
+                )
             code = _oracle_code(instruction)
             if code:
                 call = {"id": "oracle_sales", "name": "execute", "arguments": json.dumps({"code": code})}
@@ -923,6 +930,8 @@ class TeamAgent(BaseAgent):
                 _trim_history(messages)
                 entry = {"response_id": None, "started_at": _timestamp(), "tool_calls": []}
                 if not steps:
+                    if route:
+                        entry["oracle_family"] = route.family
                     entry["runtime"] = {"bundled": self._runtime.bundled, "imports": self._runtime.libraries}
                 steps.append(entry)
                 self._save(steps, secret)

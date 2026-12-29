@@ -15,6 +15,14 @@ Gói nén trong `.task-runtime/` chỉ dùng ở máy local và được Git b�
 
 Để dựng image harness, dùng `docker build --platform linux/amd64 -t track2-harness:local .` từ `kit/`. Docker tự tạo gói dependency từ file khóa phiên bản và chỉ copy mã harness với các file cần thiết. Không đưa file môi trường hoặc dữ liệu task vào image. Khi chuẩn bị ZIP nộp, kèm cả build_runtime.py, task-requirements.txt và Dockerfile.dockerignore cùng các file BTC yêu cầu.
 
+## Điều phối 37 dạng public trên nhánh oracle
+
+`oracle_routes.py` khai báo mỗi dạng một lần trong `ROUTES`. Hàm `identify` chỉ đọc nội dung đề, chuẩn hóa Unicode, hoa thường và khoảng trắng. Khi đúng một dạng khớp, agent thêm hướng giải cho dạng đó và ghi `steps[0].extra.oracle_family`. Nếu thiếu dấu hiệu hoặc nhiều dạng cùng khớp, agent dùng luồng mặc định.
+
+Các nhánh public hiện dùng model cùng hướng giải riêng. Khi triển khai solver cho một dạng, dùng `route.family` trong `TeamAgent.run` để gọi module tương ứng. Đọc tham số từ đề và dữ liệu trong môi trường, kiểm tra kết quả sau thao tác. Nếu đã ghi dữ liệu thì đối chiếu trạng thái trước khi thử lại để tránh ghi trùng.
+
+Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_routes` từ kit. Khi có bộ public, test đối chiếu cả 100 đề và các bản biến đổi với tên dạng trong thư mục. Tên thư mục chỉ dùng trong test. Bài kiểm tra này đo nhận diện, chưa đo độ chính xác của lời giải.
+
 ## D5 xếp lịch phỏng vấn
 
 Với đề có hộp thư tuyển dụng, quy chế PDF, lịch XLSX và thông báo PNG, agent dùng một lượt model đọc ảnh rồi gọi `oracle_interviews.run` qua Code Mode. Cần gói offline ở trên cho `openpyxl`, `pypdf`, `requests` và `bs4`. Solver xác thực thư, tối ưu lịch theo quy chế, ghi hai tệp JSON và đối chiếu thư đã gửi sau mỗi lần POST. Nếu hộp thư có phản hồi mâu thuẫn, solver dừng để tránh gửi trùng.
