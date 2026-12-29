@@ -40,6 +40,7 @@ class TaskRuntime:
                 for filename in ("oracle_tra_danh_sach.py", "oracle_trich_cong_van.py",
                                  "code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
                                  "oracle_don_hang_b2b.py",
+                                 "oracle_ho_so_du_thau.py",
                                  "d5_web.py", "oracle_doi_chieu_ba_ben.py",
                                  "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",

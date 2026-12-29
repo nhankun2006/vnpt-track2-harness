@@ -2,9 +2,10 @@
 import json
 
 from team_agent import oracle_don_hang_b2b
+from team_agent import oracle_ho_so_du_thau
 from team_agent import oracle_doi_chieu_ba_ben
 
-SOLVERS = {m.FAMILY: m for m in (oracle_doi_chieu_ba_ben, oracle_don_hang_b2b,)}
+SOLVERS = {m.FAMILY: m for m in (oracle_doi_chieu_ba_ben, oracle_ho_so_du_thau, oracle_don_hang_b2b,)}
 SUCCESS = "exit_code: 0\nstdout:\n"
 
 
