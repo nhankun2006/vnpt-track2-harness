@@ -21,6 +21,48 @@ Helper chỉ GET, không thực thi JavaScript hoặc áp dụng CSS, không t�
 Thiết kế tham khảo [Tencent BrowserSkill](https://github.com/tencent/browserskill/blob/main/docs/structured-extraction.md) (đọc có cấu trúc, chọn bảng, giới hạn output và đọc thụ động) và [Vercel agent-browser](https://github.com/vercel-labs/agent-browser/blob/main/skill-data/core/SKILL.md) (ưu tiên biểu diễn ngữ nghĩa gọn); helper này là parser HTML tĩnh, không phải browser hay accessibility tree.
 
 
+## Đọc snapshot bằng ref
+
+TeamAgent áp dụng cách gắn ref cho phần tử từ [agent-browser](https://github.com/vercel-labs/agent-browser/blob/e461e8e92fc8b90d1952259f52b0351045ee6594/cli/src/native/snapshot.rs#L1337)
+và cách tách bản ghi theo schema từ [Crawl4AI](https://github.com/unclecode/crawl4ai/blob/ae5bf8403c68688cd2893b5890d32d4dda7cfb19/crawl4ai/extraction_strategy.py#L1084).
+Implementation dùng thư viện chuẩn của Python cho HTML tĩnh. Phạm vi gồm bảng,
+link và form. Chưa hỗ trợ selector CSS/XPath tùy ý hay thao tác trình duyệt.
+
+Mỗi lần đọc tạo một bộ ref mới. Giữ `output_path` cùng ref từ chính lần đọc đó.
+Nếu lấy ref của lần khác, helper báo lỗi. Ref chỉ xác định phần tử trong file,
+không phản ánh thay đổi trên website sau khi tải. Đọc lại trang khi cần trạng thái mới.
+
+- `tables` chứa ref, chỉ số bảng, tên cột và số dòng tính cả header.
+- `navigation` liệt kê tối đa 10 link và form ngoài bảng. Các link trong ô chỉ nằm trong file.
+  Khi `navigation_truncated` bằng true, đọc tiếp `links` và `forms` có ref trong file.
+- Tìm `extract_snapshot` qua `search` hoặc `describe` với `kind="python_api"`.
+  Hàm chỉ đọc file trong `execute`. Link trả dict có `href`, form trả dict có `controls`.
+  Hàm không gửi GET hoặc submit form. Kiểm tra nguồn URL trước khi dùng cookie.
+
+Ví dụ cho bảng có cột Mã đơn và Trạng thái, với `meta` là kết quả `tools.inspect_html`.
+
+```python
+import pandas as pd
+
+fields = {
+    'id': 'Mã đơn',
+    'state': 'Trạng thái',
+    'url': {'column': 'Mã đơn', 'attr': 'href'},
+}
+records = tools.extract_snapshot(path=meta['output_path'],
+                                 ref=meta['tables'][0]['ref'], fields=fields)
+df = pd.DataFrame.from_records(records, columns=list(fields))
+state = 'Đã giao'
+selected = df.query('state == @state', engine='python')
+print(len(selected), selected['url'].nunique())
+```
+
+Bỏ `fields` để lấy mọi cột theo header duy nhất. Có thể dùng chỉ số cột từ 0
+khi thiếu hoặc trùng header. Hàng đầu chỉ được bỏ khi toàn bộ ô là `th`.
+Giá trị text giữ nguyên dạng chuỗi. `href` trả `None` nếu ô không có link và báo
+lỗi nếu có nhiều link. Dùng `attr='links'` để lấy cả danh sách. Khi có ô gộp hoặc
+số ô không đều, helper báo lỗi để agent kiểm tra trực tiếp `rows` đã lưu.
+
 ## Lọc và xử lý bảng lớn
 
 Với `section=rows`, `filter_text` lọc theo chuỗi con không phân biệt hoa thường trên nội dung ô; thêm `filter_column` (chỉ số ô bắt đầu từ 0) để chỉ lọc một cột. Phép lọc áp dụng cho mọi dòng, kể cả dòng header. Các ô trong preview có tối đa ba link; file export giữ đầy đủ text và link của mọi ô, cùng chỉ số dòng gốc và thông tin rowspan/colspan. Không tự mở rộng ô gộp.

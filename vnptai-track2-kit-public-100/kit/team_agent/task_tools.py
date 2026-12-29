@@ -7,6 +7,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -358,6 +359,112 @@ class _SafeHTMLRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+def extract_snapshot(*, path, ref, fields=None):
+    """Resolve one snapshot-local reference without network access."""
+    page = json.loads(Path(path).read_text(encoding='utf-8'))
+    match = re.fullmatch(r'@([a-f0-9]{8}):([tlf])(0|[1-9][0-9]{0,8})', ref) if isinstance(ref, str) else None
+    if not match or match[1] != page.get('snapshot_id'):
+        raise ValueError('Invalid or stale ref. Use the ref and output_path from one snapshot.')
+    kind = {'t': 'tables', 'l': 'links', 'f': 'forms'}[match[2]]
+    index = int(match[3])
+    if index >= len(page[kind]) or page[kind][index].get('ref') != ref:
+        raise ValueError('Missing snapshot element')
+    element = page[kind][index]
+    if kind != 'tables':
+        if fields is not None:
+            raise ValueError('fields applies only to tables')
+        return element
+
+    rows = element['rows']
+    if not rows or len(rows) != element['row_count']:
+        raise ValueError('Empty or incomplete table')
+    first = rows[0]['cells']
+    if not first or any(c['header'] for c in first) != all(c['header'] for c in first):
+        raise ValueError('Mixed or empty header. Inspect saved cells directly.')
+    has_header = all(c['header'] for c in first)
+    headers = [c['text'] for c in first] if has_header else []
+    if fields is None:
+        if not headers or not all(headers) or len(set(headers)) != len(headers):
+            raise ValueError('Supply fields with zero-based indices for missing or duplicate headers')
+        fields = {h: h for h in headers}
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError('fields must map output names to columns')
+    selectors = []
+    for name, spec in fields.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError('Output names must be nonempty strings')
+        attr = 'text'
+        if isinstance(spec, dict):
+            if set(spec) - {'column', 'attr'}:
+                raise ValueError('Expected column and optional attr')
+            attr = spec.get('attr', 'text')
+            spec = spec.get('column')
+        if isinstance(spec, str):
+            if headers.count(spec) != 1:
+                raise ValueError(f'Missing or ambiguous header {spec!r}. Check headers or use an index.')
+            spec = headers.index(spec)
+        if type(spec) is not int or not 0 <= spec < len(first) or attr not in ('text', 'href', 'links'):
+            raise ValueError('Expected a zero-based column and text, href or links')
+        selectors.append((name, spec, attr))
+
+    records = []
+    for i, row in enumerate(rows):
+        cells = row['cells']
+        if len(cells) != len(first) or any(c['rowspan'] != '1' or c['colspan'] != '1' for c in cells):
+            raise ValueError(f'Irregular or merged cells at row {i}. Inspect saved cells directly.')
+        if has_header and i == 0:
+            continue
+        item = {}
+        for name, column, attr in selectors:
+            cell = cells[column]
+            if attr == 'href':
+                links = cell['links']
+                if len(links) > 1:
+                    raise ValueError(f'Multiple links at row {i}, column {column}. Use attr=links.')
+                item[name] = links[0]['href'] if links else None
+            else:
+                item[name] = cell[attr]
+        records.append(item)
+    return records
+
+
+def _snapshot_summary(page, path):
+    summary = {'section': 'snapshot', 'output_path': path, 'status': page['status'],
+               'title': page['title'], 'table_count': len(page['tables']), 'tables': [],
+               'link_count': len(page['links']), 'form_count': len(page['forms']),
+               'tables_truncated': False, 'navigation': [], 'navigation_truncated': False}
+    if not page['tables']:
+        summary['text'] = page['content'][:300]
+        summary['text_truncated'] = len(page['content']) > 300
+    for table in page['tables']:
+        headers = table['headers']
+        item = {k: table[k] for k in ('ref', 'index', 'row_count')}
+        item['headers'] = [h[:100] for h in headers[:20]]
+        item['headers_truncated'] = item['headers'] != headers
+        summary['tables'].append(item)
+        if len(json.dumps(summary)) > LIMIT:
+            item.update(headers=[], headers_truncated=True)
+            if len(json.dumps(summary)) > LIMIT:
+                summary['tables'].pop()
+            summary['tables_truncated'] = len(summary['tables']) < len(page['tables'])
+            break
+    for element in page['links'] + page['forms']:
+        if 'ref' not in element:
+            continue
+        item = {'ref': element['ref'], 'kind': element['kind']}
+        if element['kind'] == 'link':
+            item['label'] = element['text'][:80]
+        else:
+            item['method'] = element['method'][:12]
+            item['controls_total'] = element['controls_total']
+        summary['navigation'].append(item)
+        if len(summary['navigation']) > 10 or len(json.dumps(summary)) > LIMIT:
+            summary['navigation'].pop()
+            summary['navigation_truncated'] = True
+            break
+    return summary
+
+
 def inspect_html(args):
     """Read a bounded static HTML snapshot. Offsets refer to records, not web pages."""
     source = args.get('url')
@@ -413,6 +520,10 @@ def inspect_html(args):
 
     # Keep complete values in the private snapshot, bound only inline previews.
     full = section == 'snapshot'
+    # Keep links on data rows out of the compact navigation even on large pages.
+    ignored = {'script', 'style', 'template', 'noscript'}
+    nav = set(_nodes(root, {'a', 'form'}, ignored | {'table'})) if full else set()
+    snapshot_id = secrets.token_hex(4) if full else None
 
     def clip(value, limit):
         return value if full else value[:limit]
@@ -438,7 +549,7 @@ def inspect_html(args):
                 if text:
                     yield {'kind': 'text', 'tag': node.tag, 'text': clip(text, 300)}
         if section in ('overview', 'forms'):
-            for index, form in enumerate(_nodes(root, {'form'})):
+            for index, form in enumerate(_nodes(root, {'form'}, {'script', 'style', 'template', 'noscript'})):
                 controls = []
                 for control in _nodes(form, {'input', 'select', 'textarea', 'button'}, {'form'}):
                     attrs = control.attrs
@@ -446,16 +557,23 @@ def inspect_html(args):
                                      'name': clip((attrs.get('name') or ''), 160), 'id': clip((attrs.get('id') or ''), 160),
                                      'value': ('[redacted]' if (attrs.get('type') or '').lower() == 'password' else clip((attrs.get('value') or _html_text(control)), 160)),
                                      'checked': 'checked' in attrs, 'disabled': 'disabled' in attrs})
-                yield {'kind': 'form', 'index': index, 'method': clip((form.attrs.get('method') or 'get').upper(), 20),
+                item = {'kind': 'form', 'index': index, 'method': clip((form.attrs.get('method') or 'get').upper(), 20),
                        'action': clip(resolve(form.attrs.get('action')), 500), 'controls': clip(controls, 12),
                        'controls_total': len(controls), 'controls_truncated': not full and len(controls) > 12}
+                if form in nav:
+                    item['ref'] = f'@{snapshot_id}:f{index}'
+                yield item
         if section in ('overview', 'tables'):
             for index, table in enumerate(tables):
                 yield {'kind': 'table', **table_info(index, table)}
         if section in ('overview', 'links'):
-            for node in _nodes(root, {'a'}, {'script', 'style', 'template', 'noscript'}):
-                if 'href' in node.attrs:
-                    yield {'kind': 'link', 'text': clip(_html_text(node), 300), 'href': clip(resolve(node.attrs['href']), 500)}
+            links = (n for n in _nodes(root, {'a'}, ignored) if 'href' in n.attrs)
+            for i, node in enumerate(links):
+                item = {'kind': 'link', 'text': clip(_html_text(node), 300),
+                        'href': clip(resolve(node.attrs['href']), 500)}
+                if node in nav:
+                    item['ref'] = f'@{snapshot_id}:l{i}'
+                yield item
         if section == 'rows':
             if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(tables):
                 raise ValueError('rows requires a valid zero-based table_index; list tables first')
@@ -474,11 +592,13 @@ def inspect_html(args):
                                             for link in _nodes(cell, {'a'}, {'table'}) if 'href' in link.attrs]}
                                  for cell, text in zip(cells, texts)]}
     if full:
-        page = {'source': source or str(path), 'status': status, 'title': title,
+        page = {'snapshot_id': snapshot_id, 'source': source or str(path),
+                'status': status, 'title': title,
                 'content': _plain_html(root, resolve)}
         for key in ('headings', 'text', 'links', 'forms', 'tables'):
             page[key] = list(records(key))
         for table in page['tables']:
+            table['ref'] = f"@{page['snapshot_id']}:t{table['index']}"
             table['rows'] = list(records('rows', table['index']))
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='page-',
                                          suffix='.json', delete=False) as stream:
@@ -487,25 +607,7 @@ def inspect_html(args):
             except Exception:
                 Path(stream.name).unlink(missing_ok=True)
                 raise
-        summary = {'section': 'snapshot', 'output_path': stream.name, 'status': status,
-                   'title': title, 'table_count': len(tables), 'tables': [],
-                   'link_count': len(page['links']), 'form_count': len(page['forms']),
-                   'tables_truncated': False}
-        for table in page['tables']:
-            headers = table['headers']
-            item = {'index': table['index'], 'row_count': table['row_count'],
-                    'headers': [h[:100] for h in headers[:20]]}
-            item['headers_truncated'] = item['headers'] != headers
-            summary['tables'].append(item)
-            if len(json.dumps(summary)) > LIMIT:
-                summary['tables'].pop()
-                summary['tables_truncated'] = True
-                break
-        # Show short navigation text on non-table pages only.
-        if not tables:
-            summary['text'] = page['content'][:300]
-            summary['text_truncated'] = len(page['content']) > 300
-        return summary
+        return _snapshot_summary(page, stream.name)
 
     all_records = list(records(section, args.get('table_index')))
     if output_path:

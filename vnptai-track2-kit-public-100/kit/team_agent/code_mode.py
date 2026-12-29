@@ -33,6 +33,7 @@ def main():
                  'read_file': read_file, 'verify_evidence': verify_evidence,
                  'search_skill': search_skill,
                  'tools': SimpleNamespace(inspect_html=inspect_html, read_file=read_file,
+                                          extract_snapshot=module.extract_snapshot,
                                           verify_evidence=verify_evidence,
                                           search_skill=search_skill)}
     exec(compile(source, '<execute>', 'exec'), namespace)

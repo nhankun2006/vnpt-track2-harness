@@ -60,21 +60,17 @@ print(json.dumps({{'count': len(rows), 'sum': sum(int(r['cells'][1]['text']) for
             discovery = run_code(f"""
 import json
 meta = tools.inspect_html(path={str(html)!r})
-print(json.dumps([meta['output_path'], meta['tables'][0]['headers']]))
+print(json.dumps([meta['output_path'], meta['tables'][0]['headers'], meta['tables'][0]['ref']]))
 """)
             self.assertEqual(discovery.returncode, 0, discovery.stderr)
-            output, columns = json.loads(discovery.stdout)
+            output, columns, ref = json.loads(discovery.stdout)
             self.addCleanup(Path(output).unlink)
             self.assertEqual(columns, ['ID', 'status'])
             html.unlink()
             query = run_code(f"""
-import json
 import pandas as pd
-with open({str(output)!r}, encoding='utf-8') as f:
-    rows = json.load(f)['tables'][0]['rows']
-headers = [cell['text'] for cell in rows[0]['cells']]
-df = pd.DataFrame([[c['text'] for c in r['cells']] for r in rows[1:]],
-                  columns=headers, dtype='string')
+rows = tools.extract_snapshot(path={output!r}, ref={ref!r})
+df = pd.DataFrame.from_records(rows)
 state = 'done'
 selected = df.query('status == @state', engine='python')
 print(len(df), len(selected))
@@ -94,7 +90,7 @@ print(len(df), len(selected))
         self.assertEqual(_describe_catalog('table_rows', 'python_api')['matches'], [])
 
     def test_published_python_api_examples_execute(self):
-        for name in ('inspect_html', 'read_file', 'verify_evidence', 'search_skill'):
+        for name in ('inspect_html', 'extract_snapshot', 'read_file', 'verify_evidence', 'search_skill'):
             with self.subTest(name=name):
                 entry = _describe_catalog(name, 'python_api')['matches'][0]
                 result = run_code(entry['example'])

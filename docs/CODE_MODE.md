@@ -26,6 +26,7 @@ Trong `execute`, namespace `tools` được inject sẵn; **không import các h
 Các hàm nhận tham số keyword tương ứng với tool gốc:
 
 - `tools.inspect_html(**kwargs)`: kết quả như tool `inspect_html`, bao gồm giới hạn preview.
+- `tools.extract_snapshot(path=..., ref=..., fields=...)` đọc [bảng, link hoặc form đã lưu](HTML_TOOL.md#đọc-snapshot-bằng-ref) theo ref, chỉ dùng trong code mode.
 - `tools.read_file(**kwargs)`: kết quả như tool `read_file`.
 - `tools.verify_evidence(**kwargs)`: kết quả như tool `verify_evidence`.
 - `tools.search_skill(name='table_manipulate')`: trả text hướng dẫn skill trong cùng
@@ -38,20 +39,16 @@ meta = tools.inspect_html(path='/tmp/orders.html')
 print(meta['output_path'], meta['tables'])
 ```
 
-Thay đường dẫn bên dưới bằng `output_path` vừa nhận. Ví dụ giả định bảng đầu tiên
-có một hàng tiêu đề và cột `status`. Nếu đã biết schema, gộp hai đoạn trong cùng
-`execute` và dùng trực tiếp `meta['output_path']` thay cho đường dẫn minh họa.
+Dùng đường dẫn và ref từ lượt trước. Ví dụ giả định bảng có cột `status`.
+Nếu biết schema từ đầu, dùng thẳng `meta['output_path']` và `meta['tables'][0]['ref']`
+trong cùng lượt `execute` và bỏ lệnh in metadata.
 
 ```python
-import json
 import pandas as pd
 
-with open('/tmp/page-example.json', encoding='utf-8') as f:
-    table = json.load(f)['tables'][0]
-rows = table['rows']
-assert len(rows) == table['row_count']
-df = pd.DataFrame([[c['text'] for c in r['cells']] for r in rows[1:]],
-                  columns=table['headers'], dtype='string')
+rows = tools.extract_snapshot(path='/tmp/page-example.json', ref='@ab123456:t0',
+                              fields={'status': 'status'})
+df = pd.DataFrame.from_records(rows, columns=['status'])
 state = 'done'
 selected = df.query('status == @state', engine='python')
 print(dict(total=len(df), matched=len(selected)))

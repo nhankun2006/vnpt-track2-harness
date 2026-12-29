@@ -8,7 +8,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from team_agent.task_tools import inspect_html, LIMIT
+from team_agent.task_tools import extract_snapshot, inspect_html, LIMIT
 
 HTML = '''<html><head><title>Report</title><base href="/app/"></head><body>
 <h1>Sales <em>today</em></h1><script><h1>ignore</h1></script>
@@ -20,6 +20,69 @@ HTML = '''<html><head><title>Report</title><base href="/app/"></head><body>
 
 
 class HtmlToolTests(unittest.TestCase):
+    def snapshot(self, html):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'page.html'
+            path.write_text(html)
+            meta = inspect_html({'path': str(path)})
+            self.addCleanup(Path(meta['output_path']).unlink)
+            return meta
+
+    def test_navigation_refs_are_scoped_and_read_only(self):
+        meta = self.snapshot(HTML)
+        link, form = meta['navigation']
+        self.assertEqual(link['label'], 'Orders')
+        self.assertNotIn('secret', json.dumps(meta))
+        self.assertEqual(extract_snapshot(path=meta['output_path'], ref=link['ref'])['href'], '/app/orders')
+        controls = extract_snapshot(path=meta['output_path'], ref=form['ref'])['controls']
+        self.assertEqual(controls[1]['value'], '[redacted]')
+        other = self.snapshot(HTML)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            extract_snapshot(path=other['output_path'], ref=link['ref'])
+        with self.assertRaisesRegex(ValueError, 'Missing snapshot'):
+            extract_snapshot(path=meta['output_path'], ref=link['ref'][:-1] + '9')
+
+    def test_schema_extracts_all_rows_and_keeps_detail_links_out_of_navigation(self):
+        meta = self.snapshot('<table><tr><th>Mã</th><th>State</th></tr>' +
+            ''.join(f'<tr><td><a href="/detail/{i}">{i:05}</a></td><td>ok</td></tr>'
+                    for i in range(2646)) + '</table><a href="/next">Next</a>')
+        self.assertLess(len(json.dumps(meta)), 800)
+        self.assertNotIn('detail', json.dumps(meta))
+        self.assertEqual([n['label'] for n in meta['navigation']], ['Next'])
+        path = meta['output_path']
+        self.assertEqual(extract_snapshot(path=path, ref=meta['navigation'][0]['ref'])['href'], '/next')
+        rows = extract_snapshot(path=path, ref=meta['tables'][0]['ref'], fields={
+            'id': 'Mã', 'url': {'column': 0, 'attr': 'href'}})
+        self.assertEqual(len(rows), 2646)
+        self.assertEqual(rows[0], {'id': '00000', 'url': '/detail/0'})
+        self.assertEqual(rows[-1]['url'], '/detail/2645')
+
+    def test_explicit_fields_for_ambiguous_tables(self):
+        meta = self.snapshot('<table><tr><td>first</td><td><a href="/a">A</a>'
+                             '<a href="/b">B</a></td></tr></table>'
+                             '<table><tr><th>x</th><th>x</th></tr><tr><td>1</td><td>2</td></tr></table>'
+                             '<table><tr><th>ID</th></tr><tr><td colspan="2">1</td></tr></table>')
+        def read(i, fields=None):
+            return extract_snapshot(path=meta['output_path'], ref=meta['tables'][i]['ref'], fields=fields)
+        with self.assertRaisesRegex(ValueError, 'indices'):
+            read(0)
+        self.assertEqual(read(0, {'id': 0}), [{'id': 'first'}])
+        self.assertEqual(len(read(0, {'all': {'column': 1, 'attr': 'links'}})[0]['all']), 2)
+        with self.assertRaisesRegex(ValueError, 'Multiple links'):
+            read(0, {'link': {'column': 1, 'attr': 'href'}})
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            read(1, {'id': 'x'})
+        self.assertEqual(read(1, {'id': 1}), [{'id': '2'}])
+        with self.assertRaisesRegex(ValueError, 'merged'):
+            read(2)
+
+    def test_summary_limits_navigation_and_exposes_truncation(self):
+        meta = self.snapshot(''.join(f'<a href="/{i}">Link {i}</a>' for i in range(20)))
+        self.assertEqual(len(meta['navigation']), 10)
+        self.assertTrue(meta['navigation_truncated'])
+        self.assertEqual(len(json.loads(Path(meta['output_path']).read_text())['links']), 20)
+        self.assertLessEqual(len(json.dumps(meta)), LIMIT)
+
     def test_http_extracts_structured_data_and_pages_table_rows(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
