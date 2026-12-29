@@ -22,7 +22,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
-from team_agent import oracle_interviews, oracle_prices, oracle_sales
+from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
 from team_agent.guidance import feedback
 from team_agent.oracle_routes import identify
 from team_agent.runtime import SKILLS, TaskRuntime
@@ -1021,6 +1021,15 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family == "d1.nhap-kho-theo-giao-hang":
+                spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
+                if spec:
+                    count, scanned = spec
+                    paths = [f"/app/files/phieu_giao/phieu_giao_{i:02}.png"
+                             for i in range(1, count + 1)] if scanned else []
+                    if await self._warehouse(oracle_nhap_kho_theo_giao_hang, paths, instruction,
+                                             environment, deadline, steps, call_model, route.family):
+                        return
             if route and route.family == "d1.duyet-phieu-chi-gui":
                 dept = vouchers.department(instruction)
                 if dept and await self._vouchers(dept, environment, deadline, steps, call_model, route.family):

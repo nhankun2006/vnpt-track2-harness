@@ -79,12 +79,16 @@ def run(module, instruction, vision):
     shop = Shop(instruction)
     state = Path(os.environ["TEAM_AGENT_WORK"]) / (module.__name__ + ".json")
     try:
-        plan = module.prepare(shop, instruction, vision)
         if state.exists():
-            if json.loads(state.read_text()) != plan:
+            saved = json.loads(state.read_text())
+            if saved["instruction"] != instruction or saved["vision"] != vision:
                 raise RuntimeError("Inconsistent retry")
+            plan = saved["plan"]
         else:
-            state.write_text(json.dumps(plan))
+            plan = module.prepare(shop, instruction, vision)
+            tmp = state.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(instruction=instruction, vision=vision, plan=plan)))
+            tmp.replace(state)
         module.commit(shop, plan)
         target = Path("/app/output/answer.json")
         target.parent.mkdir(exist_ok=True)
