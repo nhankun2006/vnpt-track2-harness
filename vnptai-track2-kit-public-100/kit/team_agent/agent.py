@@ -23,6 +23,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
+from team_agent import oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
@@ -1154,7 +1155,7 @@ class TeamAgent(BaseAgent):
             if route and route.family == "d5.chon-nha-cung-cap" and "bi_loai" in instruction:
                 if await self._vouchers(None, environment, deadline, steps, call_model, route.family, suppliers):
                     return
-            if route and route.family in oracle_receipts.SOLVERS:
+            if route and (route.family in oracle_receipts.SOLVERS or route.family in oracle_d5.SOLVERS):
                 async def receipt_tool(name, args):
                     call = {"id": f"receipt_{len(steps)}", "name": name, "arguments": json.dumps(args)}
                     steps.append({"started_at": _timestamp(), "oracle_family": route.family, "tool_calls": [call]})
@@ -1173,8 +1174,9 @@ class TeamAgent(BaseAgent):
                                      messages=[{"role": "user", "content": content}])
                     return record["content"]
 
-                if await oracle_receipts.run(oracle_receipts.SOLVERS[route.family], instruction,
-                                             self._runtime, receipt_tool, transcribe):
+                solver = oracle_d5 if route.family in oracle_d5.SOLVERS else oracle_receipts
+                if await solver.run(solver.SOLVERS[route.family], instruction, self._runtime,
+                                    receipt_tool, transcribe):
                     return
             if route and route.family == "d1.nhap-kho-theo-giao-hang":
                 spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
