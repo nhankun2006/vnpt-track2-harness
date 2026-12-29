@@ -24,6 +24,7 @@ from openai import AsyncOpenAI
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
 from team_agent.guidance import feedback
+from team_agent import oracle_tra_danh_sach as purchases, oracle_trich_cong_van as letters
 from team_agent.oracle_routes import identify
 from team_agent.runtime import SKILLS, TaskRuntime
 from team_agent.trajectory import to_atif
@@ -864,6 +865,50 @@ class TeamAgent(BaseAgent):
             raise RuntimeError("Unconfirmed warehouse update. Inspect documents before retrying.")
         return True
 
+    async def _pdf(self, instruction, family, environment, deadline, steps, call_model):
+        if "pypdf" not in self._runtime.libraries:
+            return False
+
+        async def tool(name, **args):
+            call = {"id": f"pdf_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+            steps.append({"started_at": _timestamp(), "oracle_family": family, "tool_calls": [call]})
+            call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                     deadline - time.monotonic())
+            return call["result"], image
+
+        text = " ".join(unicodedata.normalize("NFC", instruction).casefold().split())
+        if family == "d4.tra-danh-sach":
+            criteria = purchases.recognize(text)
+            if not criteria:
+                return False
+            code = f"from oracle_tra_danh_sach import run\nrun({criteria!r})"
+        else:
+            fields = letters.recognize(text)
+            if not fields or "PIL" not in self._runtime.libraries:
+                return False
+            folder = self._runtime.root + "/state"
+            result, _ = await tool("execute", code=f"from oracle_trich_cong_van import capture\ncapture({folder!r})")
+            if not result.startswith("exit_code: 0\nstdout:\nLetter captured"):
+                return False
+            content = [{"type": "text", "text": letters.PROMPT}]
+            for label in ("head", "signature"):
+                _, image = await tool("view_image", path=f"{folder}/{label}.png")
+                if not image:
+                    return False
+                content.append({"type": "image_url", "image_url": {"url": image}})
+            record = {"oracle_family": family}
+            steps.append(record)
+            await call_model(record, messages=[{"role": "user", "content": content}], max_tokens=1024)
+            reply = record["content"] or ""
+            try:
+                data, _ = json.JSONDecoder().raw_decode(reply[reply.index("{"):])
+                lines = letters.solve(fields, data)
+            except (ValueError, KeyError, TypeError):
+                return False
+            code = f"from oracle_trich_cong_van import save\nsave({lines!r})"
+        result, _ = await tool("execute", code=code)
+        return result.startswith("exit_code: 0\nstdout:\nPDF verified ")
+
     async def _run_prices(self, instruction, route, environment, deadline, steps, call_model):
         task = oracle_prices.recognize(instruction)
         if not task or not {"pypdf", "bs4", "requests"}.issubset(self._runtime.libraries):
@@ -1039,6 +1084,9 @@ class TeamAgent(BaseAgent):
                 if spec and await self._warehouse(
                         oracle_dieu_chinh_ton_kho, [spec[-1]] if spec[-1].endswith(".png") else [],
                         instruction, environment, deadline, steps, call_model, route.family):
+                    return
+            if route and route.family in ("d4.tra-danh-sach", "d4.trich-cong-van"):
+                if await self._pdf(instruction, route.family, environment, deadline, steps, call_model):
                     return
             if route and route.family == "d1.cap-nhat-gia-hang-loat":
                 if await self._run_prices(instruction, route, environment, deadline, steps, call_model):
