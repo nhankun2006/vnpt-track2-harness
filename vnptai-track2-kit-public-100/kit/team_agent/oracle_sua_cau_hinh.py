@@ -86,6 +86,26 @@ def edit(config, settings):
     return result, touched
 
 
+def affected_files(config, settings):
+    targets = set()
+    for key in settings:
+        if key == "port":
+            targets.update({"portal.env", "portal.service"} | ({"portal.conf", "app.json"} & config.keys()))
+        elif key == "workers":
+            targets.update({"portal.env"} | ({"app.json"} & config.keys()))
+        elif key == "memory":
+            targets.add("portal.service")
+        elif key == "cron":
+            targets.add("cron.jobs")
+        elif key == "retention":
+            targets.add("metrics.env")
+        elif key in ("rotate", "audit_level"):
+            targets.add("audit.ini")
+        elif key in ("log_level", "bind"):
+            targets.add("portal.env")
+    return targets
+
+
 def authorized(rights, person, stamp, affected):
     when = date.fromisoformat(stamp)
     return any(name == person and date.fromisoformat(start) <= when <= date.fromisoformat(end)
@@ -106,26 +126,29 @@ def apply(config, policy, services):
         elif code in policy["revoked"]:
             reason = "THIEU_THAM_QUYEN"
         else:
-            proposed, affected = edit(config, settings)
+            affected = affected_files(config, settings)
             if authorized(policy["rights"], person, stamp, affected):
-                config = proposed
+                config, _ = edit(config, settings)
                 for target, amended, signer, changes in policy.get("amendments", []):
                     if target != code or amended < stamp or "0.0.0.0" in str(changes):
                         continue
-                    revision, touched = edit(config, changes)
+                    touched = affected_files(config, changes)
                     if authorized(policy["rights"], signer, amended, touched):
-                        config = revision
+                        config, _ = edit(config, changes)
                 applied.append(code)
                 continue
             reason = "THIEU_THAM_QUYEN"
         rejected.append(dict(ma_phieu=code, ma_ly_do=reason))
+    ref_day = max(date.fromisoformat(t[1]) for t in policy["tickets"])
     for row in services.values():
         if row is None:
             continue
-        name, signer, size = row
+        name, signer, size = row[:3]
+        when = date.fromisoformat(row[3]) if len(row) > 3 and row[3] else ref_day
         if not re.fullmatch(r"svc_\d+\.env", name) or type(size) is not int or size <= 0:
             raise ValueError("Invalid pool target")
-        if any(signer == r[0] and ("svc_*.env" in r[3] or name in r[3]) for r in policy["rights"]):
+        if any(signer == r[0] and date.fromisoformat(r[1]) <= when <= date.fromisoformat(r[2])
+               and ("svc_*.env" in r[3] or name in r[3]) for r in policy["rights"]):
             config[name] = replace_one(config[name], r"^(POOL_SIZE=)\d+$", size)
     return config, dict(da_ap_dung=applied, tu_choi=rejected)
 

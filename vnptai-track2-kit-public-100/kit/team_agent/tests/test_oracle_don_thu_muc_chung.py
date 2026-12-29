@@ -27,3 +27,22 @@ class DocumentTest(TestCase):
             self.assertEqual((root / "out/da_sap_xep/DA-98/bao_cao.txt").read_bytes(),
                              (folder / "b.txt").read_bytes())
             self.assertEqual(len(list(folder.iterdir())), 6)
+
+    def test_duplicate_basenames_in_different_subdirs(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "chia_se/a").mkdir(parents=True)
+            (root / "chia_se/b").mkdir(parents=True)
+            (root / "files").mkdir()
+            p1 = root / "chia_se/a/scan.png"
+            p2 = root / "chia_se/b/scan.png"
+            p1.write_bytes(b"img-1")
+            p2.write_bytes(b"img-2")
+            data = {"documents": {
+                "a/scan.png": ["DA-10", "bao_cao", "2024-01-01", "ok"],
+                "b/scan.png": ["DA-10", "bao_cao", "2024-02-01", "ok"],
+            }}
+            with patch.object(solver.files, "read", lambda p: "trung_lap" if p.suffix == ".pdf" else ""):
+                report = solver.solve(root, root / "out", data, "")
+            self.assertEqual(report, {"trung_lap": [], "giu_lai": []})
+            self.assertEqual((root / "out/da_sap_xep/DA-10/bao_cao.png").read_bytes(), b"img-2")

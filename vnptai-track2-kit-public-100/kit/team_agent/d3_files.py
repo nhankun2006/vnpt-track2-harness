@@ -55,7 +55,11 @@ def copy_checked(src, dest):
         raise IOError("Copy verification failed")
 
 
+MAX_SHEET_DIM = 4096
+
+
 def scan(path):
+    import math
     from PIL import Image
     if path.suffix == ".png":
         return Image.open(path).convert("RGB")
@@ -63,18 +67,28 @@ def scan(path):
     pages = [image.image.convert("RGB") for p in PdfReader(path).pages for image in p.images]
     if not pages:
         raise ValueError("No scanned pages")
-    sheet = Image.new("RGB", (max(p.width for p in pages), sum(p.height for p in pages)), "white")
-    y = 0
-    for page in pages:
-        sheet.paste(page, (0, y))
-        y += page.height
+    cols = 1 if len(pages) == 1 else math.ceil(math.sqrt(len(pages)))
+    rows = math.ceil(len(pages) / cols)
+    cell_w = max(p.width for p in pages)
+    cell_h = max(p.height for p in pages)
+    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), "white")
+    for idx, page in enumerate(pages):
+        r, c = divmod(idx, cols)
+        sheet.paste(page, (c * cell_w, r * cell_h))
+    longest = max(sheet.width, sheet.height)
+    if longest > MAX_SHEET_DIM:
+        scale = MAX_SHEET_DIM / longest
+        sheet = sheet.resize((max(1, round(sheet.width * scale)), max(1, round(sheet.height * scale))),
+                             Image.Resampling.LANCZOS)
     return sheet
 
 
-def groups(label, paths, prompt, size=5, references=()):
-    for start in range(0, len(paths), size):
-        part = paths[start:start+size]
-        yield label, prompt, list(references) + part, [p.name for p in part]
+def groups(label, paths, prompt, size=5, references=(), base=None):
+    chunk = max(1, size - len(references))
+    for start in range(0, len(paths), chunk):
+        part = paths[start:start+chunk]
+        keys = [p.relative_to(base).as_posix() if base is not None else p.name for p in part]
+        yield label, prompt, list(references) + part, keys
 
 
 def prepare(module, root, work):
@@ -87,8 +101,9 @@ def prepare(module, root, work):
                 scan(path).save(work / filename)
                 cache[path] = filename
             images.append(cache[path])
+        names = [p.relative_to(root).as_posix() if root in p.parents else p.name for p in paths]
         batches.append(dict(label=label, prompt=prompt, images=images,
-                            names=[p.name for p in paths], keys=keys))
+                            names=names, keys=keys))
     (work / "manifest.json").write_text(json.dumps(batches, ensure_ascii=False))
 
 

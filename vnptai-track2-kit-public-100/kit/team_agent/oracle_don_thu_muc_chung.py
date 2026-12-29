@@ -17,7 +17,8 @@ def batches(root):
     yield from files.groups("documents", list(scans.values()), """Mỗi ảnh trả [mã dự án DA-..., loại
 ke_hoach/bao_cao/bien_ban/thiet_ke, ngày phê duyệt cuối YYYY-MM-DD, trạng thái held/draft/ok].
 Không dùng ngày tạo nháp. held nếu niêm phong kiểm toán còn hiệu lực, chỉ xét ✓ chưa gạch.
-draft nếu dự thảo chưa ban hành. Không suy đoán từ tên tệp.""")
+draft nếu dự thảo chưa ban hành. Không suy đoán từ tên tệp.""",
+                            base=root / "chia_se")
 
 
 def parse(text):
@@ -53,7 +54,8 @@ def solve(root, stage, data, instruction):
         if len(names) > 1:
             duplicates.append(names)
         text = files.read(paths[0])
-        project, kind, when, status = parse(text) if text else data["documents"][paths[-1].name]
+        rel_key = paths[-1].relative_to(root / "chia_se").as_posix()
+        project, kind, when, status = parse(text) if text else data["documents"][rel_key]
         if not re.fullmatch(r"DA-\d+", project) or kind not in KINDS.values() or status not in ("held","draft","ok"):
             raise ValueError("Invalid document metadata")
         if status == "held":

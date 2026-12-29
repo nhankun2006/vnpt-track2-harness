@@ -30,3 +30,14 @@ class ConfigTest(TestCase):
                                   ["YC-9", "2025-02-03", "A", {"memory": "4G"}]], revoked=[])
         changed, _ = solver.apply(config, policy, {"sheet": ["svc_2.env", "A", 99]})
         self.assertEqual(changed, {"portal.service": "MemoryMax=3G", "svc_2.env": "POOL_SIZE=5"})
+
+    def test_unauthorized_ticket_checked_before_edit_and_service_dates_enforced(self):
+        config = {"portal.env": "PORT=1\nPORT=2\n", "svc_2.env": "POOL_SIZE=5"}
+        policy = dict(rights=[["A", "2025-01-01", "2025-01-31", ["svc_2.env"]]],
+                      tickets=[["YC-1", "2025-02-10", "B", {"port": 9999}]],
+                      amendments=[], revoked=[])
+        changed, report = solver.apply(config, policy, {"sheet": ["svc_2.env", "A", 99]})
+        self.assertEqual(report, {"da_ap_dung": [], "tu_choi": [{"ma_phieu": "YC-1", "ma_ly_do": "THIEU_THAM_QUYEN"}]})
+        self.assertEqual(changed["svc_2.env"], "POOL_SIZE=5")
+        in_window, _ = solver.apply(config, policy, {"sheet": ["svc_2.env", "A", 99, "2025-01-15"]})
+        self.assertEqual(in_window["svc_2.env"], "POOL_SIZE=99")
