@@ -39,9 +39,9 @@ class TaskRuntime:
             with tarfile.open(helpers, "w:gz") as tar:
                 for filename in ("oracle_tra_danh_sach.py", "oracle_trich_cong_van.py",
                                  "code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
-                                 "oracle_prices.py", "price_shop.py", "warehouse.py",
+                                 "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
-                                 "oracle_nhap_kho_theo_giao_hang.py"):
+                                 "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")

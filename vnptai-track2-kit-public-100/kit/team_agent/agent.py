@@ -7,6 +7,7 @@ from collections import Counter
 import json
 import math
 import mimetypes
+import os
 import random
 import re
 import tempfile
@@ -21,8 +22,10 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
+from team_agent import oracle_receipts
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
+from team_agent import oracle_doi_chieu_nhap_kho as receipts
 from team_agent.guidance import feedback
 from team_agent import oracle_tra_danh_sach as purchases, oracle_trich_cong_van as letters
 from team_agent.oracle_routes import identify
@@ -865,19 +868,52 @@ class TeamAgent(BaseAgent):
             raise RuntimeError("Unconfirmed warehouse update. Inspect documents before retrying.")
         return True
 
-    async def _pdf(self, instruction, family, environment, deadline, steps, call_model):
-        if "pypdf" not in self._runtime.libraries:
-            return False
-
-        async def tool(name, **args):
-            call = {"id": f"pdf_{len(steps)}", "name": name, "arguments": json.dumps(args)}
-            steps.append({"started_at": _timestamp(), "oracle_family": family, "tool_calls": [call]})
+    def _oracle_tool(self, prefix, route, environment, deadline, steps):
+        async def tool(name, args):
+            call = {"id": f"{prefix}_{name}_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+            steps.append({"started_at": _timestamp(), "tool_calls": [call], "oracle_family": route.family,
+                          "runtime": {"bundled": self._runtime.bundled, "imports": self._runtime.libraries}})
             call["result"], image = await self._tool(name, call["arguments"], environment,
                                                      deadline - time.monotonic())
             return call["result"], image
+        return tool
 
+    async def _run_receipts(self, instruction, route, environment, deadline, steps, call_model):
+        page = receipts.recognize(instruction)
+        if page is None:
+            return False
+        tool = self._oracle_tool("receipts", route, environment, deadline, steps)
+        root = self._runtime.root
+        code = f"from oracle_doi_chieu_nhap_kho import capture\ncapture({page}, {root!r})"
+        result, _ = await tool("execute", {"code": code})
+        if not result.startswith("exit_code: 0\nstdout:\nCaptured documents"):
+            return False
+        content = [{"type": "text", "text": receipts.VISION_PROMPT}]
+        for number in (1, page):
+            _, image = await tool("view_image", {"path": f"{root}/document-{number}.png"})
+            if not image:
+                return False
+            content.append({"type": "image_url", "image_url": {"url": image}})
+        record = {"oracle_family": route.family}
+        steps.append(record)
+        await call_model(record, messages=[{"role": "user", "content": content}], max_tokens=2048)
+        try:
+            answer = receipts.solve(record["content"] or "")
+        except (ValueError, TypeError, KeyError):
+            return False
+        code = f"from oracle_doi_chieu_nhap_kho import save\nsave({answer!r})"
+        result, _ = await tool("execute", {"code": code})
+        if not result.startswith("exit_code: 0\nstdout:\nReceipt verified"):
+            raise RuntimeError("Unconfirmed receipt form. Check saved values before retrying.")
+        return True
+
+    async def _pdf(self, instruction, route, environment, deadline, steps, call_model):
+        if "pypdf" not in self._runtime.libraries:
+            return False
+
+        tool = self._oracle_tool("pdf", route, environment, deadline, steps)
         text = " ".join(unicodedata.normalize("NFC", instruction).casefold().split())
-        if family == "d4.tra-danh-sach":
+        if route.family == "d4.tra-danh-sach":
             criteria = purchases.recognize(text)
             if not criteria:
                 return False
@@ -887,16 +923,16 @@ class TeamAgent(BaseAgent):
             if not fields or "PIL" not in self._runtime.libraries:
                 return False
             folder = self._runtime.root + "/state"
-            result, _ = await tool("execute", code=f"from oracle_trich_cong_van import capture\ncapture({folder!r})")
+            result, _ = await tool("execute", {"code": f"from oracle_trich_cong_van import capture\ncapture({folder!r})"})
             if not result.startswith("exit_code: 0\nstdout:\nLetter captured"):
                 return False
             content = [{"type": "text", "text": letters.PROMPT}]
             for label in ("head", "signature"):
-                _, image = await tool("view_image", path=f"{folder}/{label}.png")
+                _, image = await tool("view_image", {"path": f"{folder}/{label}.png"})
                 if not image:
                     return False
                 content.append({"type": "image_url", "image_url": {"url": image}})
-            record = {"oracle_family": family}
+            record = {"oracle_family": route.family}
             steps.append(record)
             await call_model(record, messages=[{"role": "user", "content": content}], max_tokens=1024)
             reply = record["content"] or ""
@@ -906,7 +942,7 @@ class TeamAgent(BaseAgent):
             except (ValueError, KeyError, TypeError):
                 return False
             code = f"from oracle_trich_cong_van import save\nsave({lines!r})"
-        result, _ = await tool("execute", code=code)
+        result, _ = await tool("execute", {"code": code})
         return result.startswith("exit_code: 0\nstdout:\nPDF verified ")
 
     async def _run_prices(self, instruction, route, environment, deadline, steps, call_model):
@@ -914,14 +950,7 @@ class TeamAgent(BaseAgent):
         if not task or not {"pypdf", "bs4", "requests"}.issubset(self._runtime.libraries):
             return False
 
-        async def tool(name, args):
-            call = {"id": "prices_" + name, "name": name, "arguments": json.dumps(args)}
-            steps.append({"started_at": _timestamp(), "tool_calls": [call], "oracle_family": route.family,
-                          "runtime": {"bundled": self._runtime.bundled, "imports": self._runtime.libraries}})
-            call["result"], image = await self._tool(name, call["arguments"], environment,
-                                                     deadline - time.monotonic())
-            return call["result"], image
-
+        tool = self._oracle_tool("prices", route, environment, deadline, steps)
         transcription = ""
         if task.notice and task.notice.endswith(".png"):
             _, image = await tool("view_image", {"path": task.notice})
@@ -967,7 +996,7 @@ class TeamAgent(BaseAgent):
         active_tools = set(CORE_TOOLS)
         advisor_calls = 0
         last_advisor_step = -ADVISOR_MIN_BATCH_GAP
-        async def call_model(record, *, timeout_cap=None, retry_on_limit=True, **kwargs):
+        async def call_model(record, *, timeout_cap=None, retry_on_limit=True, request_model=None, **kwargs):
             record["started_at"] = _timestamp()
             started = time.monotonic()
             record["max_tokens"] = kwargs.get("max_tokens")
@@ -981,7 +1010,8 @@ class TeamAgent(BaseAgent):
                         raise TimeoutError("Insufficient time for the LLM request cooldown")
                     try:
                         response = await asyncio.wait_for(
-                            client.chat.completions.create(model=model, stream=False, **kwargs),
+                            client.chat.completions.create(
+                                model=request_model or model, stream=False, **kwargs),
                             timeout=max(0.001, min(deadline - time.monotonic(), timeout_cap) if timeout_cap is not None else deadline - time.monotonic()))
                         break
                     except Exception as exc:
@@ -1066,6 +1096,28 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family in oracle_receipts.SOLVERS:
+                async def receipt_tool(name, args):
+                    call = {"id": f"receipt_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+                    steps.append({"started_at": _timestamp(), "oracle_family": route.family, "tool_calls": [call]})
+                    call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                             deadline - time.monotonic())
+                    return call["result"], image
+
+                async def transcribe(content, *, review=False):
+                    selected = model
+                    if review:
+                        allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
+                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == "v-pro"), model)
+                    record = {"oracle_family": route.family, "model": selected}
+                    steps.append(record)
+                    await call_model(record, request_model=selected, max_tokens=3072,
+                                     messages=[{"role": "user", "content": content}])
+                    return record["content"]
+
+                if await oracle_receipts.run(oracle_receipts.SOLVERS[route.family], instruction,
+                                             self._runtime, receipt_tool, transcribe):
+                    return
             if route and route.family == "d1.nhap-kho-theo-giao-hang":
                 spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
                 if spec:
@@ -1085,8 +1137,12 @@ class TeamAgent(BaseAgent):
                         oracle_dieu_chinh_ton_kho, [spec[-1]] if spec[-1].endswith(".png") else [],
                         instruction, environment, deadline, steps, call_model, route.family):
                     return
+            if route and route.family == "d4.doi-chieu-nhap-kho":
+                if await self._run_receipts(instruction, route, environment, deadline, steps, call_model):
+                    return
+                self._save(steps, secret)
             if route and route.family in ("d4.tra-danh-sach", "d4.trich-cong-van"):
-                if await self._pdf(instruction, route.family, environment, deadline, steps, call_model):
+                if await self._pdf(instruction, route, environment, deadline, steps, call_model):
                     return
             if route and route.family == "d1.cap-nhat-gia-hang-loat":
                 if await self._run_prices(instruction, route, environment, deadline, steps, call_model):
