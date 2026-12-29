@@ -7,6 +7,8 @@ import tarfile
 import tempfile
 import uuid
 
+from team_agent.d3_files import FAMILIES, module_name
+
 PACKAGE = Path(__file__).resolve().parent
 SKILLS = ("table_manipulate", "batch_processing")
 IMPORTS = ("openpyxl", "numpy", "pandas", "PIL", "requests", "bs4", "pypdf")
@@ -40,7 +42,8 @@ class TaskRuntime:
                 for filename in ("code_mode.py", "task_tools.py", "workspace.py", "oracle_interviews.py",
                                  "oracle_prices.py", "price_shop.py", "warehouse.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
-                                 "oracle_nhap_kho_theo_giao_hang.py"):
+                                 "oracle_nhap_kho_theo_giao_hang.py", "d3_files.py",
+                                 *(module_name("d3." + family) + ".py" for family in FAMILIES)):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")
