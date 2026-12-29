@@ -21,7 +21,7 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
-from team_agent import oracle_dieu_chinh_ton_kho
+from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_prices, oracle_sales
 from team_agent.guidance import feedback
 from team_agent.oracle_routes import identify
@@ -785,6 +785,47 @@ class TeamAgent(BaseAgent):
         except Exception as exc:
             return f"Tool failed ({type(exc).__name__}): {exc}", None
 
+    async def _vouchers(self, dept, environment, deadline, steps, call_model, family):
+        review = vouchers.Review(dept)
+        actions = []
+        for _ in range(MAX_STEPS):
+            if deadline - time.monotonic() < 2:
+                break
+            report = review.report() if actions is None else None
+            code = f"from oracle_duyet_phieu_chi_gui import desktop\ndesktop({actions!r}, {report!r})"
+            entry = {"started_at": _timestamp(), "oracle_family": family, "tool_calls": []}
+            steps.append(entry)
+            for name, args in [("execute", {"code": code}),
+                               ("view_image", {"path": self._runtime.root + "/state/voucher.png"})]:
+                call = {"id": f"voucher_{name}_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+                entry["tool_calls"].append(call)
+                call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                         deadline - time.monotonic())
+                if name == "execute":
+                    if not call["result"].startswith("exit_code: 0\n"):
+                        if not review.awaiting and not review.done:
+                            return False
+                        raise RuntimeError("Check last voucher action before retry")
+                    if report is not None:
+                        return True
+            if not image:
+                raise RuntimeError("Missing desktop screenshot")
+            record = {}
+            steps.append(record)
+            prompt = vouchers.PROMPT + json.dumps(vars(review), ensure_ascii=False)
+            await call_model(record, messages=[{"role": "user", "content": [
+                {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image}},
+            ]}], max_tokens=1024)
+            text = record["content"] or ""
+            try:
+                event, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+                actions = review.transition(event)
+                review.error = ""
+            except (ValueError, KeyError, TypeError) as exc:
+                actions = []
+                review.error = str(exc)[:150]
+        raise RuntimeError("Incomplete voucher review")
+
     async def _warehouse(self, module, paths, instruction, environment, deadline, steps, call_model, family):
         if not {"requests", "bs4", "pypdf"}.issubset(self._runtime.libraries):
             return False
@@ -980,6 +1021,10 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family == "d1.duyet-phieu-chi-gui":
+                dept = vouchers.department(instruction)
+                if dept and await self._vouchers(dept, environment, deadline, steps, call_model, route.family):
+                    return
             if route and route.family == "d1.dieu-chinh-ton-kho":
                 spec = oracle_dieu_chinh_ton_kho.inputs(instruction)
                 if spec and await self._warehouse(
