@@ -26,6 +26,9 @@ from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_h
 from team_agent import oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
+from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
+from team_agent import oracle_duyet_thanh_toan_ncc
+from team_agent import oracle_max_theo_nhom, oracle_tach_thanh_dong
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
 from team_agent import oracle_doi_chieu_nhap_kho as receipts
@@ -619,6 +622,16 @@ def _trim_history(messages: list[dict]) -> None:
             message["content"] = "[Earlier tool image compacted.]"
 
 
+D2_BATCH_SOLVERS = {
+    "d2.cong-theo-thang": ("oracle_cong_theo_thang", oracle_cong_theo_thang, "Monthly totals saved to"),
+    "d2.tach-thanh-dong": ("oracle_tach_thanh_dong", oracle_tach_thanh_dong, "Split orders saved to"),
+    "d2.max-theo-nhom": ("oracle_max_theo_nhom", oracle_max_theo_nhom, "Max revenue per branch saved to"),
+    "d2.dien-gia-tri": ("oracle_dien_gia_tri", oracle_dien_gia_tri, "Updated gradebook saved to"),
+    "d2.bang-cong-luong": ("oracle_bang_cong_luong", oracle_bang_cong_luong, "Payroll saved to"),
+    "d2.duyet-thanh-toan-ncc": ("oracle_duyet_thanh_toan_ncc", oracle_duyet_thanh_toan_ncc, "Payment decisions saved to"),
+}
+
+
 def _oracle_code(instruction):
     if oracle_sales.POLICY in instruction and oracle_sales.ADMIN in instruction:
         questions = oracle_sales.parse_questions(instruction)
@@ -1163,11 +1176,14 @@ class TeamAgent(BaseAgent):
                                                              deadline - time.monotonic())
                     return call["result"], image
 
-                async def transcribe(content, *, review=False):
+                async def transcribe(content, *, review=False, names=False):
                     selected = model
-                    if review:
+                    if review or names:
+                        preferred = "v-flash" if names else "v-pro"
                         allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
-                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == "v-pro"), model)
+                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == preferred), model)
+                        if names and selected == model:
+                            return None
                     record = {"oracle_family": route.family, "model": selected}
                     steps.append(record)
                     await call_model(record, request_model=selected, max_tokens=3072,
@@ -1178,6 +1194,17 @@ class TeamAgent(BaseAgent):
                 if await solver.run(solver.SOLVERS[route.family], instruction, self._runtime,
                                     receipt_tool, transcribe):
                     return
+            if route and route.family in D2_BATCH_SOLVERS:
+                mod_name, mod, marker = D2_BATCH_SOLVERS[route.family]
+                if mod.inputs(instruction):
+                    code = f"from {mod_name} import run\nrun({instruction!r})"
+                    call = {"id": mod_name, "name": "execute", "arguments": json.dumps({"code": code})}
+                    steps.append({"started_at": _timestamp(), "oracle_family": route.family, "tool_calls": [call]})
+                    result, _ = await self._tool("execute", call["arguments"], environment, deadline - time.monotonic())
+                    call["result"] = result
+                    if result.startswith("exit_code: 0\n") and marker in result:
+                        return
+                    self._save(steps, secret)
             if route and route.family == "d1.nhap-kho-theo-giao-hang":
                 spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
                 if spec:
