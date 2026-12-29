@@ -7,6 +7,7 @@ from collections import Counter
 import json
 import math
 import mimetypes
+import os
 import random
 import re
 import tempfile
@@ -21,6 +22,7 @@ from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
+from team_agent import oracle_receipts
 from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
 from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
 from team_agent import oracle_doi_chieu_nhap_kho as receipts
@@ -955,7 +957,7 @@ class TeamAgent(BaseAgent):
         active_tools = set(CORE_TOOLS)
         advisor_calls = 0
         last_advisor_step = -ADVISOR_MIN_BATCH_GAP
-        async def call_model(record, *, timeout_cap=None, retry_on_limit=True, **kwargs):
+        async def call_model(record, *, timeout_cap=None, retry_on_limit=True, request_model=None, **kwargs):
             record["started_at"] = _timestamp()
             started = time.monotonic()
             record["max_tokens"] = kwargs.get("max_tokens")
@@ -969,7 +971,8 @@ class TeamAgent(BaseAgent):
                         raise TimeoutError("Insufficient time for the LLM request cooldown")
                     try:
                         response = await asyncio.wait_for(
-                            client.chat.completions.create(model=model, stream=False, **kwargs),
+                            client.chat.completions.create(
+                                model=request_model or model, stream=False, **kwargs),
                             timeout=max(0.001, min(deadline - time.monotonic(), timeout_cap) if timeout_cap is not None else deadline - time.monotonic()))
                         break
                     except Exception as exc:
@@ -1054,6 +1057,28 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if route and route.family in oracle_receipts.SOLVERS:
+                async def receipt_tool(name, args):
+                    call = {"id": f"receipt_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+                    steps.append({"started_at": _timestamp(), "oracle_family": route.family, "tool_calls": [call]})
+                    call["result"], image = await self._tool(name, call["arguments"], environment,
+                                                             deadline - time.monotonic())
+                    return call["result"], image
+
+                async def transcribe(content, *, review=False):
+                    selected = model
+                    if review:
+                        allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
+                        selected = next((m.strip() for m in allowed if m.strip().split("/")[-1] == "v-pro"), model)
+                    record = {"oracle_family": route.family, "model": selected}
+                    steps.append(record)
+                    await call_model(record, request_model=selected, max_tokens=3072,
+                                     messages=[{"role": "user", "content": content}])
+                    return record["content"]
+
+                if await oracle_receipts.run(oracle_receipts.SOLVERS[route.family], instruction,
+                                             self._runtime, receipt_tool, transcribe):
+                    return
             if route and route.family == "d1.nhap-kho-theo-giao-hang":
                 spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
                 if spec:

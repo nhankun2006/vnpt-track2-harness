@@ -31,6 +31,12 @@ Một nhánh `d1.cap-nhat-gia-hang-loat` dùng chung cho bảng đã duyệt, th
 
 Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_prices` để kiểm tra bằng dữ liệu giả lập. Cần benchmark riêng để xác nhận việc đọc ảnh và lưu giá trên hệ thống của đề.
 
+## D4 phiếu thu và hóa đơn ảnh
+
+Sau khi nhận diện đề, `oracle_receipts.py` dùng một lệnh Code Mode để liệt kê ảnh và chuẩn bị bản phóng to trong thư mục tạm. Agent gửi tối đa 12 ảnh có đánh số trong một lượt. Khi thiếu ảnh, mã trùng mâu thuẫn hoặc sai số cửa hàng, agent quay về luồng mặc định. Lệnh thứ hai ghi CSV hoặc XLSX vào file tạm, đọc lại và chỉ thay file đích sau khi đối chiếu.
+
+Với phiếu thu, Pillow phóng to vùng viết tay trên mẫu ngang. Nếu không đọc được cả lô, agent thử lại trên bản gốc. Khi số và chữ lệch nhau, agent đọc riêng dòng chữ trên bản đã che số của mẫu ngang, ưu tiên `v-pro` nếu có trong `VNPTAI_MODELS`. Python đổi chữ sang đồng và gộp theo số phiếu. Với hóa đơn bán lẻ, agent giữ riêng các tên gần giống, không suy ngược tổng bị mờ từ tiền thừa và chỉ đánh dấu các tổng bị ảnh hưởng. XLSX cần `openpyxl`.
+
 ## D5 xếp lịch phỏng vấn
 
 Với đề có hộp thư tuyển dụng, quy chế PDF, lịch XLSX và thông báo PNG, agent dùng một lượt model đọc ảnh rồi gọi `oracle_interviews.run` qua Code Mode. Cần gói offline ở trên cho `openpyxl`, `pypdf`, `requests` và `bs4`. Solver xác thực thư, tối ưu lịch theo quy chế, ghi hai tệp JSON và đối chiếu thư đã gửi sau mỗi lần POST. Nếu hộp thư có phản hồi mâu thuẫn, solver dừng để tránh gửi trùng.
