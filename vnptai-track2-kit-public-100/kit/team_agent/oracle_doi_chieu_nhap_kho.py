@@ -38,10 +38,12 @@ Nếu không đọc rõ hoặc sai loại chứng từ trả {}."""
 
 def solve(content):
     data = json.loads(content.strip().removeprefix("```json").removesuffix("```"))
-    if not data["invoice"] or data["invoice"] != data["reference"]:
+    if not isinstance(data["invoice"], str) or not data["invoice"].strip() or data["invoice"] != data["reference"]:
         raise ValueError("Different invoices")
 
     def index(rows):
+        if not isinstance(rows, list):
+            raise ValueError("Expected a list of items")
         result = {}
         for code, name, *values in rows:
             if not isinstance(code, str) or not isinstance(name, str) or not name.isprintable():
