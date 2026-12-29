@@ -1,8 +1,10 @@
 import json
-import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -10,55 +12,86 @@ from pathlib import Path
 
 import viewer
 
+HARBOR = Path(__file__).resolve().parents[4] / 'vnptai-track2-kit-public-100/kit/.venv/bin/harbor'
+
+
+def trajectory(message):
+    return {'schema_version': 'ATIF-v1.8', 'agent': {'name': 'test', 'version': '1'}, 'steps': [{'step_id': 1, 'source': 'agent', 'message': message}]}
+
+
+def wait_for(check):
+    for _ in range(100):
+        if check():
+            return
+        time.sleep(.05)
+    raise AssertionError('Expected event was not observed')
+
 
 class ViewerTests(unittest.TestCase):
-    def test_snapshot_survives_trial_deletion_and_new_attempt(self):
+    def test_event_watch_keeps_last_state_of_each_attempt(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             jobs, archive = root / 'jobs', root / 'archive'
-            source = jobs / 'job' / 'trial' / 'agent' / 'trajectory.json'
-            source.parent.mkdir(parents=True)
-            source.write_text('{"attempt": 1, "error": 429}')
-            viewer.archive_scan(jobs, archive)
-            viewer.archive_scan(jobs, archive)
-            shutil.rmtree(jobs / 'job' / 'trial')
-            source.parent.mkdir(parents=True)
-            source.write_text('{"attempt": 2}')
-            viewer.archive_scan(jobs, archive)
-            snapshots = [json.loads(p.read_text()) for p in archive.rglob('*.json')]
-            self.assertEqual(sorted(x['attempt'] for x in snapshots), [1, 2])
-            self.assertEqual(json.loads(source.read_text()), {'attempt': 2})
+            jobs.mkdir()
+            collector = viewer.AttemptArchive(jobs, archive)
+            watcher = viewer.InotifyWatcher(collector)
+            stop = threading.Event()
+            thread = threading.Thread(target=watcher.run, args=(stop,))
+            thread.start()
+            try:
+                source = jobs / 'job' / 'trial' / 'agent' / 'attempts' / 'first.json'
+                source.parent.mkdir(parents=True)
+                viewer.atomic_write(source, json.dumps(trajectory('working')).encode())
+                saved = archive / 'attempts/job/trial/first.json'
+                wait_for(saved.exists)
+                viewer.atomic_write(source, json.dumps(trajectory('429')).encode())
+                wait_for(lambda: json.loads(saved.read_text())['steps'][0]['message'] == '429')
+                import shutil
+                shutil.rmtree(jobs / 'job/trial')
+                source = jobs / 'job' / 'trial' / 'agent' / 'attempts' / 'second.json'
+                source.parent.mkdir(parents=True)
+                viewer.atomic_write(source, json.dumps(trajectory('done')).encode())
+                second = archive / 'attempts/job/trial/second.json'
+                wait_for(second.exists)
+                self.assertEqual(len(list(saved.parent.glob('*.json'))), 2)
+                self.assertEqual(json.loads(saved.read_text())['steps'][0]['message'], '429')
+                self.assertEqual(json.loads(second.read_text())['steps'][0]['message'], 'done')
+                trials = list((archive / 'harbor-attempts/job').iterdir())
+                self.assertEqual(len(trials), 2)
+            finally:
+                stop.set()
+                thread.join(3)
+                watcher.close()
 
-    def test_server_serves_archive_and_blocks_path_traversal(self):
+    def test_actual_harbor_lists_and_serves_attempt(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             jobs, archive = root / 'jobs', root / 'archive'
-            source = jobs / 'job' / 'trial' / 'agent' / 'trajectory.json'
+            source = jobs / 'job' / 'trial' / 'agent' / 'attempts' / 'first.json'
             source.parent.mkdir(parents=True)
-            source.write_text('{"steps": ["hello"]}')
-            # Bind a kernel-selected port, and reuse the same handler via a subprocess
-            # with a port held only until the server starts.
-            import socket
+            source.write_text(json.dumps(trajectory('hello')))
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
-            process = subprocess.Popen([sys.executable, viewer.__file__, '--jobs', str(jobs), '--archive', str(archive), '--port', str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            process = subprocess.Popen([sys.executable, viewer.__file__, '--jobs', str(jobs), '--archive', str(archive), '--harbor', str(HARBOR), '--port', str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                line = process.stdout.readline()
-                self.assertIn(f'127.0.0.1:{port}', line)
                 base = f'http://127.0.0.1:{port}'
-                items = json.load(urllib.request.urlopen(base + '/api/list', timeout=3))
-                self.assertEqual(len(items), 1)
-                from urllib.parse import quote
-                data = json.load(urllib.request.urlopen(base + '/api/file?id=' + quote(items[0]['id']), timeout=3))
-                self.assertEqual(data['steps'], ['hello'])
-                from urllib.error import HTTPError
-                with self.assertRaises(HTTPError) as error:
-                    urllib.request.urlopen(base + '/api/file?id=../../outside.json', timeout=3)
-                error.exception.close()
+                def ready():
+                    try:
+                        with urllib.request.urlopen(base + '/api/jobs', timeout=1) as response:
+                            return any(item['name'] == 'job' for item in json.load(response)['items'])
+                    except OSError:
+                        return False
+                wait_for(ready)
+                with urllib.request.urlopen(base + '/api/jobs/job/trials', timeout=3) as response:
+                    trials = json.load(response)['items']
+                self.assertEqual(len(trials), 1)
+                with urllib.request.urlopen(base + '/api/jobs/job/trials/' + trials[0]['name'] + '/trajectory', timeout=3) as response:
+                    data = json.load(response)
+                self.assertEqual(data['steps'][0]['message'], 'hello')
             finally:
-                process.terminate()
-                process.communicate(timeout=5)
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=10)
 
 
 if __name__ == '__main__':

@@ -59,7 +59,7 @@ Mỗi batch dùng một mã mới và chạy một lượt cho mỗi task public
 
 ## Xem trajectory qua các lần retry
 
-Skill `track2-trajectory-viewer` chạy độc lập, lưu bản sao trajectory quan sát được ngoài thư mục job và mở trang xem tại `http://127.0.0.1:8765`. Chạy từ gốc repo trước khi chạy task:
+Skill `track2-trajectory-viewer` chạy độc lập, lưu bản sao trajectory quan sát được ngoài thư mục job và mở Harbor View tại `http://127.0.0.1:8765`. Cần cài Harbor trong `.venv` của kit; có thể chỉ đường dẫn khác bằng `--harbor`. Chạy từ gốc repo trước khi chạy task:
 
 ```bash
 python3 .agents/skills/track2-trajectory-viewer/scripts/viewer.py -- track2 run <các đối số>
@@ -67,4 +67,6 @@ python3 .agents/skills/track2-trajectory-viewer/scripts/viewer.py -- track2 run 
 
 Có thể bỏ phần `-- track2 ...` để theo dõi một lệnh chạy ở terminal khác; dùng `--port` nếu cổng 8765 đã được dùng. Viewer tiếp tục chạy sau khi lệnh kết thúc; nhấn Ctrl-C để dừng. Nếu lệnh con còn chạy, Ctrl-C cũng kết thúc lệnh đó.
 
-Archive mặc định nằm ở `.trajectory-archive/` và không được đưa vào Git. Viewer chỉ đọc job, lưu từng phiên bản JSON quan sát được theo hash nội dung và không sửa kết quả gốc. Một attempt có thể có nhiều snapshot. Khởi động viewer trước `track2`: do dùng polling, viewer có thể bỏ sót file bị xóa quá nhanh và không khôi phục được trajectory đã mất trước đó. Archive có thể chứa dữ liệu nhạy cảm, cần kiểm tra trước khi chia sẻ. Xem [skill](.agents/skills/track2-trajectory-viewer/SKILL.md) để biết thêm cách dùng.
+Archive mặc định nằm ở `.trajectory-archive/` và không được đưa vào Git. Viewer dùng sự kiện inotify trên Linux để cập nhật một file cho mỗi attempt quan sát được, kể cả khi attempt kết thúc hoặc gặp 429; viewer không sửa job gốc. Bản sao ATIF được trình bày trong Harbor như các trial giả lập, không có điểm hay kết quả chấm. Với agent không tạo file attempt riêng, viewer dùng một ID dự phòng cho mỗi vòng đời trial quan sát được. Các trajectory không phải ATIF vẫn được lưu nhưng không hiển thị trong Harbor.
+
+Khởi động viewer trước `track2`. Nếu file bị xóa trước khi sự kiện được đọc hoặc hàng đợi sự kiện bị tràn thì vẫn có thể mất dữ liệu; viewer không khôi phục được trajectory đã mất trước đó. Archive có thể chứa dữ liệu nhạy cảm, cần kiểm tra trước khi chia sẻ. Xem [skill](.agents/skills/track2-trajectory-viewer/SKILL.md) để biết thêm cách dùng.
