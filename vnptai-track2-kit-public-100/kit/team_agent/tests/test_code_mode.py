@@ -103,3 +103,43 @@ print(len(df), len(selected))
         result = run_code("tools.search_skill(name='../other')")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Skill not found', result.stderr)
+
+    def test_batch_from_real_links_to_local_aggregate(self):
+        source = """
+from unittest.mock import MagicMock, patch
+from pathlib import Path
+from tools import batch_html, extract_snapshot
+pages = {
+    '/list': '<table><tr><th>Product</th></tr>' +
+             ''.join(f'<tr><td><a href="/detail/{i}">{i}</a></td></tr>' for i in [1, 2, 1]) +
+             '</table>',
+    '/detail/1': '<table><tr><th>Qty</th></tr><tr><td>5</td></tr></table>',
+    '/detail/2': '<table><tr><th>Qty</th></tr><tr><td>7</td></tr></table>',
+}
+seen = []
+def fetch(req, timeout):
+    seen.append(req.selector)
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.status = 200
+    response.geturl.return_value = req.full_url
+    response.headers.get_content_charset.return_value = 'utf-8'
+    response.read.return_value = pages[req.selector].encode()
+    return response
+url = 'http://shop.test/list'
+with patch('urllib.request.build_opener', return_value=MagicMock(open=fetch)):
+    listing = tools.inspect_html(url=url)
+    records = extract_snapshot(path=listing['output_path'], ref=listing['tables'][0]['ref'],
+                               fields={'url': {'column': 'Product', 'attr': 'href'}})
+    details, failed = batch_html(page_url=url, hrefs=[item['url'] for item in records], cache='orders')
+    assert not failed and len(details) == 2 and len(seen) == 3
+    total = sum(int(row['Qty']) for meta in details.values()
+                for row in extract_snapshot(path=meta['output_path'], ref=meta['tables'][0]['ref']))
+    tools.checkpoint('aggregate', {'total': total})
+    print(tools.restore('aggregate')['total'])
+    for meta in [listing, *details.values()]:
+        Path(meta['output_path']).unlink()
+"""
+        result = run_code(source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '12')

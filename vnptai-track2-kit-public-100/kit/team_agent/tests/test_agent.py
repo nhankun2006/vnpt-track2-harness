@@ -54,6 +54,10 @@ def advice_response(text):
 
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # Tool dispatch tests isolate setup. The real uploads run in test_runtime.
+        runtime = patch("team_agent.agent.TaskRuntime.prepare", new_callable=AsyncMock)
+        runtime.start()
+        self.addCleanup(runtime.stop)
         for target, value in [("LLM_REQUEST_INTERVAL", 0), ("LLM_RPM", 1000), ("LLM_TPM", 10000000), ("LLM_BACKOFF_BASE", 0), ("LLM_RATE_LIMIT_RETRIES", 0), ("ADVISOR_ENABLED", False)]:
             patcher = patch("team_agent.agent." + target, value)
             patcher.start()
@@ -370,6 +374,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             agent._credential_values = ['private-credential-value']
             stdout = 'x' * 7995 + 'private-credential-value' + 'y' * 9000
             environment = SimpleNamespace(exec=AsyncMock(return_value=ExecResult(stdout=stdout, stderr='', return_code=0)))
+            await agent.setup(environment)
             result, _ = await agent._tool('run_shell', '{"command":"echo data"}', environment, 10)
             self.assertNotIn('private-', result)
             self.assertIn('[output truncated]', result)
@@ -675,21 +680,20 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(trajectory['steps'][1]['advisor']['trigger'], 'failed_evidence_check')
             self.assertTrue(any('Recheck the written file.' in str(m.get('content')) for m in messages))
 
-    async def test_search_table_skill_uploads_and_reads_guidance(self):
+    async def test_search_table_skill_reads_prepared_guidance(self):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
             skill = Path(__file__).parents[1] / 'skills' / 'table_manipulate' / 'SKILL.md'
             env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout=skill.read_text(), stderr='', return_code=0)))
+            await agent.setup(env)
             result, image = await agent._tool('search_skill', '{"name":"table_manipulate"}', env, 10)
-            source, target = env.upload_file.await_args.args
-            self.assertEqual(source, skill)
-            self.assertIn(target, env.exec.await_args.args[0])
+            self.assertIn(agent._runtime.root + '/table_manipulate.md', env.exec.await_args.args[0])
             self.assertIn('inspect_html', result)
             self.assertIn('pandas', result)
             self.assertIsNone(image)
             missing, _ = await agent._tool('search_skill', '{"name":"../other"}', env, 10)
             self.assertIn('Skill not found', missing)
-            env.upload_file.assert_awaited_once()
+            env.upload_file.assert_not_awaited()
 
     async def test_five_read_calls_all_run_with_a_four_call_parallel_limit(self):
         import asyncio
@@ -767,9 +771,10 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
             env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout='result\n', stderr='', return_code=0)))
+            await agent.setup(env)
             code = 'print("hello $(not a shell command)")'
             result, image = await agent._tool('execute', json.dumps({'code': code}), env, 10)
-            self.assertEqual(env.upload_file.await_count, 3)
+            env.upload_file.assert_not_awaited()
             command = env.exec.await_args.args[0]
             self.assertEqual(base64.urlsafe_b64decode(command.split()[-1]).decode(), code)
             self.assertNotIn('$(not a shell command)', command)
@@ -777,7 +782,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(image)
             rejected, _ = await agent._tool('execute', json.dumps({'code': 'x' * 12001}), env, 10)
             self.assertIn('Invalid tool arguments', rejected)
-            self.assertEqual(env.upload_file.await_count, 3)
+            env.upload_file.assert_not_awaited()
 
     async def test_tool_schemas_expand_only_for_described_functions(self):
         def turn(i, function=None, **args):
@@ -800,7 +805,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.setup(SimpleNamespace())
                 await agent.run('Read the page', SimpleNamespace(), AgentContext())
             schemas = [{t['function']['name'] for t in call.kwargs['tools']} for call in create.await_args_list]
-            core = {'update_plan', 'search', 'describe', 'search_skill', 'execute'}
+            core = {'update_plan', 'search', 'describe', 'search_skill', 'execute', 'view_image'}
             self.assertEqual(schemas, [{'update_plan'}, core, core, core, core | {'inspect_html'}])
 
     async def test_search_discovers_table_api_and_skill(self):
@@ -842,8 +847,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             agent = TeamAgent(logs_dir=Path(folder))
             env = SimpleNamespace(upload_file=AsyncMock(), exec=AsyncMock(return_value=ExecResult(stdout='{}', stderr='', return_code=0)))
+            await agent.setup(env)
             result, image = await agent._tool('inspect_html', '{"path":"/tmp/page.html","section":"tables"}', env, 10)
-            env.upload_file.assert_awaited_once()
+            env.upload_file.assert_not_awaited()
             command = env.exec.await_args.args[0]
             payload = json.loads(base64.urlsafe_b64decode(command.split()[-1]))
             self.assertEqual(payload['operation'], 'inspect_html')

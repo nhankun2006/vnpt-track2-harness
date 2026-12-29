@@ -1,0 +1,9 @@
+**
+!build_runtime.py
+!requirements.txt
+!task-requirements.txt
+!team_agent/
+!team_agent/**
+**/__pycache__/
+**/*.pyc
+**/.env*

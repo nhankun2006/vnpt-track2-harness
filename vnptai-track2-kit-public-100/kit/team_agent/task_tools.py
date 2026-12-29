@@ -347,22 +347,30 @@ def _plain_page(text, args, source, status, title, table_count):
     return result
 
 
-class _NoAttachmentRedirect(urllib.request.HTTPRedirectHandler):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
 
 
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+        raise ValueError('Expected HTTP(S) task URL without credentials')
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)
+
+
+def same_origin_url(page_url, href):
+    if not isinstance(href, str) or not href.strip():
+        raise ValueError("Expected a nonempty link")
+    url = urllib.parse.urljoin(page_url, href)
+    if _origin(url) != _origin(page_url):
+        raise ValueError("Link must have the same origin as the page")
+    return urllib.parse.urldefrag(url).url
+
+
 def download_attachment(*, page_url, href, cookie_file=None):
     """Fetch a same-origin link without following redirects or exposing cookies."""
-    def origin(url):
-        parts = urllib.parse.urlsplit(url)
-        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
-            raise ValueError('Expected HTTP(S) task URL without credentials')
-        return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)
-
-    url = urllib.parse.urljoin(page_url, href)
-    if origin(url) != origin(page_url):
-        raise ValueError('Attachment must have the same origin as the page')
+    url = same_origin_url(page_url, href)
     request = urllib.request.Request(url)
     if cookie_file:
         cookie = Path(cookie_file).read_text(encoding='utf-8').strip()
@@ -370,7 +378,7 @@ def download_attachment(*, page_url, href, cookie_file=None):
             raise ValueError('Expected a single Cookie header value')
         request.add_unredirected_header('Cookie', cookie)
     limit = 20 * 1024 * 1024
-    with urllib.request.build_opener(_NoAttachmentRedirect()).open(request, timeout=20) as response:
+    with urllib.request.build_opener(_NoRedirect()).open(request, timeout=20) as response:
         content_type = response.headers.get_content_type()
         data = response.read(limit + 1)
         filename = response.headers.get_filename() or urllib.parse.urlsplit(url).path
@@ -508,7 +516,7 @@ def _snapshot_summary(page, path):
     return summary
 
 
-def inspect_html(args):
+def inspect_html(args, *, follow_redirects=True):
     """Read a bounded static HTML snapshot. Offsets refer to records, not web pages."""
     source = args.get('url')
     path = args.get('path')
@@ -538,7 +546,8 @@ def inspect_html(args):
         if args.get('cookie_file'):
             headers['Cookie'] = Path(args['cookie_file']).read_text(encoding='utf-8').strip()
         request = urllib.request.Request(source, headers=headers, method='GET')
-        with urllib.request.build_opener(_SafeHTMLRedirect()).open(request, timeout=20) as response:
+        redirects = _SafeHTMLRedirect() if follow_redirects else _NoRedirect()
+        with urllib.request.build_opener(redirects).open(request, timeout=20) as response:
             data = response.read(2_000_001)
             source = response.geturl()
             encoding = response.headers.get_content_charset() or 'utf-8'
@@ -702,10 +711,27 @@ def inspect_html(args):
     return result
 
 
+def _inline_html(output):
+    """Retain long native tool results for Python instead of replaying raw records."""
+    if len(json.dumps(output, ensure_ascii=False)) <= 1800 or output.get('output_path'):
+        return output
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='html-result-',
+                                     suffix='.json', delete=False) as stream:
+        json.dump(output, stream, ensure_ascii=False)
+    summary = {key: output[key] for key in ('status', 'section', 'offset', 'total',
+                                             'next_offset', 'next_char_offset') if key in output}
+    summary['result_path'] = stream.name
+    summary['preview'] = json.dumps(output.get('items', output.get('text', '')), ensure_ascii=False)[:400]
+    summary['note'] = 'Preview only. Load result_path with json.load inside execute. Check pagination.'
+    return summary
+
+
 def main():
     try:
         payload = json.loads(base64.urlsafe_b64decode(sys.argv[1]).decode())
         output = {'read_file': read_file, 'inspect_html': inspect_html, 'verify_evidence': verify}[payload['operation']](payload['args'])
+        if payload['operation'] == 'inspect_html':
+            output = _inline_html(output)
         print(json.dumps(output, ensure_ascii=False))
     except Exception as exc:
         print(json.dumps({'error': type(exc).__name__, 'message': str(exc)[:500]}, ensure_ascii=False))

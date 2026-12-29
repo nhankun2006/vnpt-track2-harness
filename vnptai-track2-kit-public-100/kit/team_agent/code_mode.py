@@ -2,42 +2,74 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stdout
 import importlib.util
+import os
 import sys
+import tempfile
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType
+
+from workspace import Workspace
 
 
-def main():
-    helper_path, skill_path, encoded_code = sys.argv[1:4]
+def run(helper_path, skill_path, encoded_code, root):
     spec = importlib.util.spec_from_file_location('team_task_tools', helper_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-
-    def inspect_html(**kwargs):
-        return module.inspect_html(kwargs)
-
-    def read_file(**kwargs):
-        return module.read_file(kwargs)
-
-    def verify_evidence(**kwargs):
-        return module.verify(kwargs)
+    work = Workspace(root, module)
 
     def search_skill(*, name):
-        if name != 'table_manipulate':
-            raise ValueError('Skill not found. Available skill: table_manipulate')
-        return Path(skill_path).read_text(encoding='utf-8')
+        if name not in ('table_manipulate', 'batch_processing'):
+            raise ValueError('Skill not found. Available skills: table_manipulate, batch_processing')
+        path = Path(skill_path)
+        if name == 'batch_processing':
+            path = path.with_name('batch_processing.md') if path.name != 'SKILL.md' else path.parents[1] / name / 'SKILL.md'
+        return path.read_text(encoding='utf-8')
 
+    tools = ModuleType('tools')
+    tools.inspect_html = lambda **kwargs: module.inspect_html(kwargs)
+    tools.read_file = lambda **kwargs: module.read_file(kwargs)
+    tools.verify_evidence = lambda **kwargs: module.verify(kwargs)
+    tools.extract_snapshot = module.extract_snapshot
+    tools.download_attachment = module.download_attachment
+    tools.search_skill = search_skill
+    for name in ('checkpoint', 'restore', 'save_script', 'read_script', 'patch_script', 'run_script', 'batch_html'):
+        setattr(tools, name, getattr(work, name))
+    sys.modules['tools'] = tools
     source = base64.urlsafe_b64decode(encoded_code).decode('utf-8')
-    namespace = {'__name__': '__main__', 'inspect_html': inspect_html,
-                 'read_file': read_file, 'verify_evidence': verify_evidence,
-                 'search_skill': search_skill,
-                 'tools': SimpleNamespace(inspect_html=inspect_html, read_file=read_file,
-                                          extract_snapshot=module.extract_snapshot,
-                                          download_attachment=module.download_attachment,
-                                          verify_evidence=verify_evidence,
-                                          search_skill=search_skill)}
-    exec(compile(source, '<execute>', 'exec'), namespace)
+    namespace = {'__name__': '__main__', 'tools': tools, 'search_skill': search_skill,
+                 'inspect_html': tools.inspect_html, 'read_file': tools.read_file,
+                 'verify_evidence': tools.verify_evidence}
+    # Preserve the original source across subsequent inspection and patch calls.
+    with tempfile.NamedTemporaryFile(mode='w+', encoding='utf-8', dir=root,
+                                     suffix='.stdout', delete=False) as stream:
+        try:
+            with redirect_stdout(stream):
+                exec(compile(source, '<execute>', 'exec'), namespace)
+        except Exception:
+            if not any(api in source for api in ('patch_script', 'run_script', 'read_script')):
+                work._write(work._path('failed', '.py'), source)
+                print('Saved source as failed. Inspect and patch it before retrying.', file=sys.stderr)
+            raise
+        finally:
+            stream.seek(0)
+            preview = stream.read(3001)
+            if len(preview) > 3000:
+                print(preview[:1300])
+                print(f'[Preview only. Full stdout: {stream.name}. Aggregate locally and verify coverage.]')
+            else:
+                print(preview, end='')
+                Path(stream.name).unlink()
+
+
+def main():
+    root = os.environ.get('TEAM_AGENT_WORK')
+    if root:
+        run(*sys.argv[1:4], root)
+    else:
+        with tempfile.TemporaryDirectory() as folder:
+            run(*sys.argv[1:4], folder)
 
 
 if __name__ == '__main__':
