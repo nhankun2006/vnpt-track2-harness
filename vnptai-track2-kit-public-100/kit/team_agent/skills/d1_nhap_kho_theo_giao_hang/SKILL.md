@@ -1,82 +1,64 @@
 ---
 name: d1_nhap_kho_theo_giao_hang
-description: Process supplier delivery notes (PDF or handwritten PNG) against purchase orders on /, /erp, /admin and /quan-ly with relaxed JSON normalization (#53), 2-step confirmation (#51), and post-write verification.
+description: Hybrid 3-5 step workflow for receiving supplier delivery notes across /, /erp, /admin, /quan-ly with relaxed JSON parsing (#53), parameterized rules and 2-step confirm (#51).
 ---
 
-# Nhập kho theo phiếu giao hàng (`d1.nhap-kho-theo-giao-hang`)
+# Nhập kho theo phiếu giao hàng — Hybrid (`d1.nhap-kho-theo-giao-hang`)
 
-## Khi nào sử dụng
-Khi đề bài yêu cầu xử lý các phiếu giao hàng trong `/app/files/phieu_giao/` (bản PDF hoặc bản chụp PNG) đối chiếu với đơn mua (`DMH-...`) trên phần mềm quản trị (`/`, `/erp`, `/admin`, `/quan-ly`) theo `/app/files/quy_trinh_nhap_kho.pdf`, lập phiếu nhập kho, đóng đơn mua (nếu quy trình yêu cầu) và ghi `/app/output/answer.json`.
+## Luồng Hybrid bắt buộc (3–5 LLM steps, KHÔNG tự viết `requests`/`BeautifulSoup`/đọc `app.js`)
+> `execute` cắt stdout ở **3000 ký tự** — luôn dùng `format_discovery_summary(info)` để đọc quy chế gọn sạch.
 
-## Đặc điểm input & biến thể
-- **Skin web**: `/` (JSON `/api/v1/purchase-orders/{id}`), `/admin`, `/erp`, `/quan-ly` (POST ở `/quan-ly` yêu cầu **xác nhận 2 bước** `xac_nhan=1`).
-- **Phiếu giao**: PDF có text hoặc PNG viết tay (`phieu_giao_01.png`, ...). Một phiếu giao có thể gộp nhiều đơn mua (`DMH-...`).
-- **Schema `answer.json`**: Kiểm tra kỹ `instruction.md`:
-  - Luôn có `chenh_lech` và `tu_choi`.
-  - Có thể có thêm `tong_gia_tri_nhap` (số nguyên không âm) tùy đề.
-
-## Quy trình chuẩn (Read-All → Compute → Write Once → Verify)
-1. **Batch discovery (`execute`)**: Chụp hash `/app/files`, đọc toàn bộ `quy_trinh_nhap_kho.pdf` bằng `d1_tools.read_pdf_text`. Liệt kê tất cả file trong `/app/files/phieu_giao/`:
-   - Nếu là `.pdf`: đọc text giữ bố cục (`layout=True`).
-   - Nếu là `.png`: tạo contact sheet phóng to hoặc crop theo preset `delivery_note` (`prepare_document_views(paths, "/tmp/d1_dn", preset="delivery_note", scale=1.5)` hoặc `build_image_zoom_sheets(paths, "/tmp/d1_dn", items_per_sheet=1, cols=1)`).
-2. **Đọc ảnh phiếu giao (nếu PNG)**: Gọi `view_image` xem song song `header` (số phiếu, tên + MST bên giao, số đơn mua), `table` (cột **Thực nhận** và **Hỏng** viết tay — không lấy cột in sẵn `Số lượng giao`), và `footer` (ghi chú giao lần cuối không giao tiếp nữa). Ô `Hỏng` trống hoặc gạch ngang `—`/`-` tính là `0`.
-   - Chuẩn hóa dữ liệu đã đọc bằng `d1_tools.normalize_delivery_notes(raw_notes, expected_count=...)` — chấp nhận cả `{"notes": [...]}`, `[{"notes": [...]}, ...]`, hoặc `[...]` (bài học **#53**).
-3. **Đọc đơn mua & đối chiếu chéo (`execute`)**:
-   - Đọc chi tiết **từng** đơn mua `DMH-...` xuất hiện trên các phiếu giao (không đụng đơn mua khác).
-   - Kiểm tra điều kiện từ chối theo **đúng thứ tự** trong PDF:
-     1. Đơn mua không tồn tại, `Đã hủy`, hoặc `Đã đóng` → từ chối cả phiếu (`DON_MUA_KHONG_HOP_LE`).
-     2. Nếu PDF có quy định `SAI_NCC`: so sánh **cả tên và mã số thuế** bên giao với đơn mua trên phần mềm (giữ số 0 đầu MST!).
-   - Phiếu bị từ chối **không** nhập dòng nào và **không** ghi vào `chenh_lech`.
-   - Với phiếu hợp lệ: tách theo từng `(đơn mua, kho nhận trên đơn mua)`:
-     - `so_dat = thuc_nhan - hong`
-     - `con_phai_giao = so_dat_mua - da_nhan`
-     - `so_nhap = min(so_dat, con_phai_giao)` (nhập vào kho nhận ghi trên đơn mua).
-     - Ghi chênh lệch (`HONG` nếu PDF có, `GIAO_THUA` nếu `so_dat > con_phai_giao`, `GIAO_THIEU` nếu `so_nhap < con_phai_giao`).
-     - Tính `tong_gia_tri_nhap` (chỉ đưa vào `answer.json` khi `instruction.md` yêu cầu).
-     - Chỉ đóng đơn mua khi PDF có mục đóng đơn, phiếu ghi rõ giao lần cuối không giao tiếp, **và** sau khi nhập vẫn còn dòng chưa nhận đủ.
-4. **Ghi dữ liệu một lần (`execute`)**:
-   - Kiểm tra trước xem `so_phieu_giao` đã có trong bảng phiếu nhập của đơn mua chưa để tránh ghi trùng.
-   - Skin `/quan-ly`: dùng `submit_form(..., auto_confirm=True)` cho cả nhập kho và đóng đơn để tự động hoàn tất bước `xac_nhan=1` (bài học **#51**).
-   - Skin `/erp`, `/admin`, `/`: dùng đúng endpoint form/JSON tương ứng của skin.
-   - Tuyệt đối không sửa đơn mua không có trên phiếu giao, không sửa số đặt/đơn giá/NCC.
-5. **Verify sau khi ghi (`execute`)**: Đọc lại từng đơn mua để xác nhận số đã nhận tăng đúng, `so_phieu_giao` xuất hiện đúng 1 lần và trạng thái `Đã đóng` (nếu có yêu cầu đóng) đã thực sự đổi.
-6. **Ghi & kiểm tra `answer.json`**: `write_json_checked` + `validate_d1_output("d1.nhap-kho-theo-giao-hang", ..., instruction=instruction, ...)`.
-
-## Các tool nên sử dụng trong Code Mode
-- `import d1_tools` (hoặc `tools.d1`):
-  - `erp_client`, `parse_vnd_int`, `parse_html_tables`, `detect_confirm_form`
-  - `read_pdf_text`, `prepare_document_views`, `build_image_zoom_sheets`, `normalize_delivery_notes`
-  - `snapshot_hashes`, `verify_files_untouched`, `write_json_checked`, `validate_d1_output`
-- `view_image`: xem ảnh cắt `header`, `table`, `footer` của từng phiếu giao.
-
-## Bẫy nghiệp vụ & lỗi cần tránh
-- **Lỗi #53 (parser JSON cứng bỏ sót mảng ngoài)**: Không viết parser `text.index("{")` tự chế; dùng `normalize_delivery_notes` và kiểm tra kỹ `result["valid"]` cùng `result["errors"]` để sửa ngay nếu thiếu phiếu/sai dòng.
-- **Lỗi #51 (`/quan-ly` confirm form)**: Không bỏ qua bước xác nhận 2 tầng ở `/quan-ly`; luôn dùng `submit_form(..., auto_confirm=True)` và đọc lại đơn mua.
-- **Lấy nhầm cột `Số lượng giao`**: Trên ảnh chụp có chữ viết tay, luôn ưu tiên cột `Thực nhận` và `Hỏng`.
-- **Phiếu gộp nhiều đơn mua**: Nhớ tách phiếu nhập theo từng đơn mua và kho nhận tương ứng trên phần mềm.
-- **Schema `tong_gia_tri_nhap`**: Chỉ xuất khóa này nếu đề bài yêu cầu.
-
-## Validate output
+### Bước 1 — Discovery trọn gói (1 lượt `execute`)
 ```python
-import d1_tools
+import d1_tools, d1_resolvers
 
-check = d1_tools.validate_d1_output(
+info = d1_resolvers.discover_web_task(
     "d1.nhap-kho-theo-giao-hang",
-    "/app/output/answer.json",
-    instruction=instruction_text,
-    files_dir="/app/files",
-    before_hashes=tools.restore("files_before"),
+    base_url,  # vd: "http://shop.local:8080/", "/erp", "/admin", "/quan-ly"
+    cookie_file="/app/.session",
 )
-assert check["valid"], check
+print(d1_resolvers.format_discovery_summary(info))
 ```
+Tự động: nhận diện skin, chụp hash `/app/files`, đọc `quy_trinh_nhap_kho.pdf`, đọc toàn bộ phiếu giao PDF + prefetch các đơn mua `DMH-...` (hoặc tạo sẵn ảnh phóng to 1.5× trong `VIEW_IMAGES` và crop `header`/`table`/`footer` trong `crop_paths` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
 
-## Ví dụ Code Mode discovery
+### Bước 2 — Xem ảnh phiếu giao (chỉ khi `DOC_MODE: png_delivery`)
+Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES` (tối đa 4 ảnh/lượt). Lấy cột viết tay **Thực nhận** và **Hỏng** (không lấy cột in sẵn `Số lượng giao`; ô trống/`—` là `0`). Giữ số 0 đầu MST. Nếu vùng nào mờ, xem thêm path tương ứng trong `crop_paths`.
+
+### Bước 3 — Dry-run với tham số quy trình đọc từ PDF (`execute`)
+`resolve_delivery_notes` tự gọi `normalize_delivery_notes` (**#53** — nhận cả `{"notes":[...]}`, `[{"notes":[...]}]`, `[...]`), tự fetch các đơn mua `DMH-...` còn thiếu trong snapshot:
 ```python
-import d1_tools
-from pathlib import Path
+import d1_resolvers
 
-tools.checkpoint("files_before", d1_tools.snapshot_hashes("/app/files"))
-print(d1_tools.read_pdf_text("/app/files/quy_trinh_nhap_kho.pdf")["text"])
-files = sorted(Path("/app/files/phieu_giao").iterdir())
-print("DELIVERY_FILES:", [p.name for p in files])
+policy_params = {
+    "expected_count": None,                         # số phiếu giao ghi trong đề
+    "invalid_order_code": "DON_MUA_KHONG_HOP_LE",
+    "invalid_order_statuses": ["Đã hủy", "Đã đóng"],
+    "check_supplier_mismatch": True,                # True nếu PDF có kiểm tra SAI_NCC
+    "supplier_mismatch_code": "SAI_NCC",
+    "discrepancy_codes": ["HONG", "GIAO_THUA", "GIAO_THIEU"],  # theo đúng PDF
+    "allow_close_order": True,                      # True nếu PDF có mục đóng đơn mua
+    "include_total_value": False,                   # True CHỈ khi đề yêu cầu tong_gia_tri_nhap
+}
+res = d1_resolvers.resolve_delivery_notes("/tmp/d1_snapshot.json", raw_notes, policy_params)
+print(res)
+assert res["ok"], res["errors"]
 ```
+
+### Bước 4 — Commit, tự động `xac_nhan=1` (#51), Verify đơn mua & Xuất `answer.json`
+```python
+import d1_resolvers
+
+out = d1_resolvers.commit_and_verify_web_task(
+    "/tmp/d1_plan.json",
+    cookie_file="/app/.session",
+    answer_path="/app/output/answer.json",
+    instruction=instruction_text,
+)
+print(out)
+```
+Tự động: lập phiếu nhập và đóng đơn (nếu cần) trên đúng skin (`/quan-ly` tự xác nhận 2 tầng `xac_nhan=1`), kiểm tra chống ghi trùng `so_phieu_giao`, đọc lại từng đơn mua để xác nhận số đã nhận & trạng thái `Đã đóng`, ghi `/app/output/answer.json` và chạy `d1_tools.validate_d1_output`.
+
+## Lưu ý nhanh
+- Tuyệt đối không in nội dung `/app/.session`.
+- Phiếu bị từ chối không nhập dòng nào và không ghi vào `chenh_lech`.
+- Nếu `POLICY` còn đoạn tiếp theo, dùng `d1_tools.read_pdf_chunk("/app/files/quy_trinh_nhap_kho.pdf", start=...)`.

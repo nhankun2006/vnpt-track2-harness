@@ -24,7 +24,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import d1_tools, d3_batches, d3_tools, oracle_d5
+from team_agent import d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
@@ -144,8 +144,19 @@ _D1_EXAMPLES = {
     "detect_confirm_form": "import d1_tools\nprint(d1_tools.detect_confirm_form('<title>Xác nhận thao tác</title><form method=\"post\"><input type=\"hidden\" name=\"xac_nhan\" value=\"1\"></form>'))",
     "clean_count_rows": "import d1_tools\nprint(d1_tools.clean_count_rows([['STT','Mã hàng','Số đếm','Ghi chú'], [1,'SP-1',10,'']]))",
     "normalize_delivery_notes": "import d1_tools\nprint(d1_tools.normalize_delivery_notes([{'notes':[{'ref':'PG-1','vendor':'A','tax':'01','final':False,'lines':[['DMH-1','M1',5,0]]}]}]))",
+    "normalize_gui_key": "import d1_tools\nprint(d1_tools.normalize_gui_key('alt+Left'))",
     "validate_d1_output": "import d1_tools\nprint(callable(d1_tools.validate_d1_output))",
     "gui_click": "import d1_tools\nprint(d1_tools.gui_click([100, 200]))",
+}
+
+_D1_RESOLVER_EXAMPLES = {
+    "discover_web_task": "import d1_resolvers\nprint(callable(d1_resolvers.discover_web_task))",
+    "format_discovery_summary": "import d1_resolvers\nprint(d1_resolvers.format_discovery_summary({'family':'d1.dieu-chinh-ton-kho','skin':'/erp','policy_digest':'ok'}))",
+    "fetch_purchase_orders": "import d1_resolvers\nprint(callable(d1_resolvers.fetch_purchase_orders))",
+    "resolve_price_updates": "import d1_resolvers\nprint(callable(d1_resolvers.resolve_price_updates))",
+    "resolve_stocktake": "import d1_resolvers\nprint(callable(d1_resolvers.resolve_stocktake))",
+    "resolve_delivery_notes": "import d1_resolvers\nprint(callable(d1_resolvers.resolve_delivery_notes))",
+    "commit_and_verify_web_task": "import d1_resolvers\nprint(callable(d1_resolvers.commit_and_verify_web_task))",
 }
 
 _D3_EXAMPLES = {
@@ -320,6 +331,17 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
             "example": _D1_EXAMPLES.get(name, f"import d1_tools, inspect\nprint(inspect.signature({api}))"),
             "usage": "Inside execute via import d1_tools or tools.d1.",
         })
+    for name, func in inspect.getmembers(d1_resolvers, inspect.isfunction):
+        if name.startswith("_") or func.__module__ != d1_resolvers.__name__:
+            continue
+        api = f"d1_resolvers.{name}"
+        catalog.append({
+            "kind": "python_api", "name": api,
+            "signature": f"{api}{inspect.signature(func, eval_str=True)}",
+            "description": inspect.getdoc(func) or name,
+            "example": _D1_RESOLVER_EXAMPLES.get(name, f"import d1_resolvers, inspect\nprint(inspect.signature({api}))"),
+            "usage": "Inside execute via import d1_resolvers or tools.d1_resolvers (also re-exported on d1_tools).",
+        })
     for name, func in inspect.getmembers(d3_tools, inspect.isfunction):
         if name.startswith("_") or func.__module__ != d3_tools.__name__:
             continue
@@ -367,7 +389,7 @@ def _search_catalog(query: str) -> dict:
     ranked.sort(key=lambda item: -item[0])
     if len(tokens) == 1 and ranked and (
         (ranked[0][1]["name"].startswith("d3_tools.") and "d3" not in tokens)
-        or (ranked[0][1]["name"].startswith("d1_tools.") and "d1" not in tokens)
+        or (ranked[0][1]["name"].startswith(("d1_tools.", "d1_resolvers.")) and "d1" not in tokens)
     ):
         for i, (_, entry) in enumerate(ranked[:12]):
             if entry["kind"] == "tool":
@@ -392,6 +414,8 @@ def _describe_catalog(name: str, kind: str | None = None) -> dict:
     name = name.removeprefix('tools.')
     if name.startswith("d1."):
         name = "d1_tools." + name.removeprefix("d1.")
+    if name.startswith("tools.d1_resolvers."):
+        name = name.removeprefix("tools.")
     if name.startswith("d3."):
         name = "d3_tools." + name.removeprefix("d3.")
     matches = [entry for entry in _catalog_entries() if entry['name'] == name and (kind is None or entry['kind'] == kind)]
@@ -752,35 +776,45 @@ D1_SKILL_BY_FAMILY = {
 
 
 def _d1_system_guidance(family: str) -> str:
-    """Compact Layer-1 guidance injected ONLY for D1 tasks (no bloat for other domains)."""
+    """Compact Layer-1 Hybrid guidance injected ONLY for D1 tasks (no bloat for other domains)."""
     skill = D1_SKILL_BY_FAMILY[family]
     if family == "d1.duyet-phieu-chi-gui":
         return (
-            f"\n[D1 Harness Strategy — {family} | Mode: Desktop GUI /app/.gui_token]\n"
-            "1. Keep update_plan ultra-brief (1 concise goal, 2-3 short mini-goals; no verbose TODO list).\n"
-            f"2. Load skill first: search_skill(name='{skill}') (or tools.search_skill(name='{skill}')).\n"
-            "3. Use `import d1_tools` (`tools.d1`): call `gc = d1_tools.gui_client(work_dir='/tmp/d1_gui')` "
-            "and `gc.screenshot(with_grid=True)` so you can read exact pixel coordinates via `view_image`.\n"
-            "4. NEVER invent voucher rules before opening and reading EVERY page of the policy PDF; "
-            "call `gc.mark_pdf_opened(evidence, pages_read=...)` after reading it and `gc.require_pdf_opened()` before deciding.\n"
-            "5. Always check `viewport_changed` and `warnings` after each `gc.act(...)`. If a click produces no change "
-            "or `REPETITION_GUARD`/`NO_PROGRESS_GUARD` fires, change strategy immediately (zoom grid crop or keyboard nav).\n"
-            "6. Never pass pipe-delimited enum strings ('a|b') as an action or reason code. "
-            "Touch ONLY vouchers of the target department, verify each saved status on screen, re-check the filtered list, "
-            f"then write `/app/output/answer.json` and run `d1_tools.validate_d1_output('{family}', '/app/output/answer.json')`."
+            f"\n[D1 Hybrid Strategy — {family} | Mode: Desktop GUI /app/.gui_token | Target: 8-12 steps]\n"
+            "0. `update_plan`: `mini_goals` MUST be a JSON array `[{\"outcome\":..., \"done_when\":...}]`, 2-3 brief items.\n"
+            f"1. Call `search_skill(name='{skill}')` AND start `execute`: "
+            "`import d1_tools; gc = d1_tools.gui_client(work_dir='/tmp/d1_gui'); print(gc.inspect_screen(zoom_top=True, detect_links=True))`.\n"
+            "2. Call `view_image` in parallel on `grid_path` and `top_zoom_path` to pick exact PDF link `(x, y)` (cross-check `blue_links`).\n"
+            "3. Call `gc.open_pdf(x, y, scroll_pages=1)`. Check `opened_visually`! If False, inspect `blue_links`/`top_zoom_path` — NEVER click the same miss twice.\n"
+            "4. Read EVERY policy page via `view_image`, call `gc.mark_pdf_opened(evidence, pages_read=...)`, then `gc.close_pdf_tab()`.\n"
+            "5. ALWAYS use `{\"type\": \"key\", \"keys\": [\"alt\", \"Left\"]}` or `{\"type\": \"key\", \"keys\": [\"ctrl\", \"w\"]}` (NEVER raw `\"key\": \"alt+Left\"`, which returns HTTP 400). "
+            "Batch reliable UI steps in ONE `gc.act([...])` call; check `viewport_changed` and `warnings` after every action.\n"
+            "6. Use `gc.crop_voucher_regions()` for signatures/seals, call `gc.require_pdf_opened()` before deciding, never use pipe strings `'a|b'`, "
+            "touch ONLY target-department vouchers, verify saved status on screen, then `d1_tools.write_json_checked` + "
+            f"`d1_tools.validate_d1_output('{family}', '/app/output/answer.json')`."
         )
+    resolver_fn = {
+        "d1.cap-nhat-gia-hang-loat": "resolve_price_updates(snap, price_items, policy_params)",
+        "d1.dieu-chinh-ton-kho": "resolve_stocktake(snap, count_rows, policy_params)",
+        "d1.nhap-kho-theo-giao-hang": "resolve_delivery_notes(snap, raw_notes, policy_params)",
+    }[family]
+    extra_args = (
+        ", warehouse='KHO-...', cutoff_date='DD/MM/YYYY', count_ref='BBKK-...'"
+        if family == "d1.dieu-chinh-ton-kho"
+        else ""
+    )
     return (
-        f"\n[D1 Harness Strategy — {family} | Mode: Web ERP /app/.session]\n"
-        "1. Keep update_plan ultra-brief (1 concise goal, 2-3 short mini-goals; no verbose TODO list).\n"
-        f"2. Load skill first: search_skill(name='{skill}') (can pair with initial execute discovery or tools.search_skill(name='{skill}')).\n"
-        "3. Follow strict side-effect discipline: Read-All -> Compute & Cross-Check in Code Mode -> Write/Submit Once -> Verify Post-State -> Write & Validate answer.json.\n"
-        "4. Use `import d1_tools` (`tools.d1`): `snapshot_hashes('/app/files')` (checkpoint it), `read_pdf_text`, "
-        "`erp_client(base_url, '/app/.session')` whose `submit_form(..., auto_confirm=True)` handles `/quan-ly` 2-step confirmation (`xac_nhan=1`) and detects stuck/error pages.\n"
-        "5. For scanned/handwritten PNG documents, zoom/crop regions with `prepare_document_views(...)` or `crop_image_regions(...)` "
-        "and inspect via `view_image`; never guess small text or handwriting. Use `clean_count_rows` / `normalize_delivery_notes` to validate extracted tables.\n"
-        "6. Never touch out-of-scope products, warehouses or purchase orders, and never print `/app/.session`. "
-        "Always re-read server state after writing, then run `d1_tools.write_json_checked` and "
-        f"`d1_tools.validate_d1_output('{family}', '/app/output/answer.json', ...)` with `verify_files_untouched`."
+        f"\n[D1 Hybrid Strategy — {family} | Mode: Web ERP /app/.session | Target: 3-6 steps]\n"
+        "STOP: DO NOT write manual `requests`, `BeautifulSoup`, `pdftotext`, or read `app.js`! "
+        "`execute` stdout truncates at 3000 chars. Use the prebuilt Hybrid Python Resolver directly:\n"
+        "0. `update_plan`: `mini_goals` MUST be a JSON array `[{\"outcome\":..., \"done_when\":...}]`, 2-3 brief items.\n"
+        f"1. DISCOVER (1 step total): call `search_skill(name='{skill}')` AND `execute`:\n"
+        f"   `import d1_tools, d1_resolvers; info = d1_resolvers.discover_web_task({family!r}, base_url, cookie_file='/app/.session'{extra_args}); print(d1_resolvers.format_discovery_summary(info))`\n"
+        "   This auto-detects skin (`/`, `/erp`, `/admin`, `/quan-ly`), paginates 100% of records, hashes `/app/files`, reads the policy PDF cleanly without truncation, saves `/tmp/d1_snapshot.json`, and pre-generates PNG crops if needed.\n"
+        "2. VIEW IMAGES (only if `VIEW_IMAGES` is non-empty): call `view_image` in PARALLEL (max 4 per turn) on the listed paths.\n"
+        f"3. DRY-RUN: read every rule/rate/rounding/code from POLICY and pass them in `policy_params` to `d1_resolvers.{resolver_fn}` -> inspect compact dry-run preview & verify `ok == True`.\n"
+        "4. COMMIT & VERIFY (1 step total): call `d1_resolvers.commit_and_verify_web_task('/tmp/d1_plan.json', cookie_file='/app/.session', instruction=...)`. "
+        "It uses `ErpClient.submit_form(..., auto_confirm=True)` (handles `/quan-ly` 2-step `xac_nhan=1`), re-reads server state to verify, writes `/app/output/answer.json`, runs `validate_d1_output` and `verify_files_untouched`. Never print `/app/.session`."
     )
 
 
