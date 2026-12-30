@@ -25,3 +25,5 @@ vnptai-track2-kit-public-100/kit/tasks/public/
 
 # Local pseudo-ground truth for offline harness evaluation (do not commit)
 pseudo_ground_truth/
+
+/ground truth/

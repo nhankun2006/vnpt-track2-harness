@@ -13,13 +13,11 @@ Khi đề bài yêu cầu rà soát `/app/chia_se/` để phân loại các tệ
 - `/app/files/tu_dien_truong.csv`: từ điển ánh xạ mã thay thế `R-...` theo `(he, ma_truong, tu_ngay, den_ngay, loai, trang_thai)`.
 - `/app/chia_se/`: tệp đa định dạng (`.txt`, `.csv`, `.xlsx`, `.docx`, `.pdf` text/scan, `.png`).
 
-## Chiến lược giải bài hiệu quả (mục tiêu 4–6 lượt LLM)
-1. **Batch discovery (`execute`)**: Chụp hash `/app` (trừ `output`), đọc `danh_muc_loai_tru.txt`, `quy_che_phan_loai.pdf`, `tu_dien_truong.csv`. Kiểm kê toàn bộ `/app/chia_se/` (`include_text_probe=True`), lưu sẵn đường dẫn các tệp text/bảng và tạo contact sheets cho `bang_loai_tru.pdf` + các ảnh/PDF scan trong `/app/chia_se/` (có thể đặt `bang_loai_tru.pdf` ở sheet riêng để đọc chính xác 100% từng chữ số miễn trừ).
-2. **Đọc ảnh song song (`view_image`)**:
-   - Đọc **đúng từng ký tự** của các mã miễn trừ trong `bang_loai_tru.pdf` (giữ số `0` đầu).
-   - Với từng `[idx]` scan trong `/app/chia_se/`, chỉ ghi nhận nhãn `CCCD` / `SDT` / `HO_CHIEU` còn hiệu lực (hoặc `[]`). **Không chép số thô** vào response hoặc `answer.json`.
-3. **Phân loại & sao chép (`execute`)**: Quét toàn bộ tệp text/docx bằng `d3_tools.scan_pii_text(..., excluded=excluded)`, tệp csv/xlsx bằng `d3_tools.scan_pii_tabular(..., excluded=excluded, dictionary=dictionary)`, kết hợp nhãn từ ảnh scan. Copy các tệp có ít nhất 1 loại vào `/app/output/han_che/<rel_path>` bằng `stage_copy_files`, ghi `answer.json`.
-4. **Validate (`execute`)**: Chạy `validate_d3_output` (tự kiểm tra không rò rỉ PII thô, không rò rỉ `R-...`, phân hoạch đủ 100% tệp và khớp SHA-256) và `verify_source_integrity`.
+## Đọc chứng từ
+Khi nhận bảng miễn trừ, chép đúng các mã kể cả số 0 đầu. Khi nhận ảnh hồ sơ, đọc riêng từng chỉ số.
+Chỉ lấy dòng còn hiệu lực. Chú ý số định danh viết thành bốn nhóm ba chữ số, số giấy tờ xuất nhập cảnh,
+mã tham chiếu hiệu lực, số di động +84. Bỏ MST doanh nghiệp và các hàng bị hủy.
+Python đối chiếu mã, phân loại, kiểm tra từng sheet, sao chép và xuất JSON chỉ chứa đường dẫn và loại.
 
 ## Các tool nên sử dụng
 - `execute` + `import d3_tools`:

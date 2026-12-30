@@ -15,7 +15,8 @@ BACKUP = "d3.khoi-phuc-sao-luu"
 LOGS = "d3.phan-tich-nhat-ky"
 PII = "d3.ra-soat-du-lieu-ca-nhan"
 CONFIG = "d3.sua-cau-hinh"
-FAMILIES = {BACKUP, LOGS, PII, CONFIG}
+CLEAN = "d3.don-thu-muc-chung"
+FAMILIES = {CLEAN, BACKUP, LOGS, PII, CONFIG}
 
 # Separate high volume scans from the governing documents. Each panel keeps
 # every page of its source, including out-of-order approval and revocation pages.
@@ -30,7 +31,7 @@ SUPPLEMENTS = {
     CONFIG: ("phieu_kiem_tra_dich_vu_", "services",
              'Đọc bảng phê duyệt của từng phiếu, bỏ đề xuất chưa duyệt. '
              'Nếu ✗ trả null. Nếu ✓ trả tên tệp, họ tên người ký không kèm chức danh và POOL_SIZE. '
-             'Ví dụ {"0":null,"1":{"file":"svc_1.env","signer":"Họ Tên","size":12}}.'),
+             'Mỗi khóa có giá trị null hoặc object với file, signer và size nguyên dương.'),
 }
 
 LOG_PROMPT = """Đọc quy chế, mọi bảng và phụ lục. Trả đúng một JSON:
@@ -55,15 +56,99 @@ log_level, bind ("0.0.0.0" nếu yêu cầu mở mạng). Không lấy giá tr�
 
 PII_PROMPT = """Đối chiếu bảng loại trừ với quy chế. Trả JSON {"excluded":["..."]} chứa
 tất cả mã ngoại lệ được liệt kê trong bảng, giữ số 0 đầu, không thêm ví dụ trong quy chế."""
-IMAGE_PROMPT = """Đọc đủ mọi trang của từng tệp, xét dòng ✓, bỏ dòng ✗, gạch hủy và mã loại trừ.
-Trả danh sách loại còn hiệu lực cho từng chỉ số. Chỉ dùng CCCD, SDT, HO_CHIEU.
-Không ghi dữ liệu thô. Ví dụ {"0":["CCCD","SDT"],"1":[]}."""
+IMAGE_PROMPT = """Đây là bước OCR nội bộ. Chỉ chép các dòng có mã/số đang có hiệu lực,
+mỗi dòng là chuỗi "nhãn: giá trị". Chép đủ từng nhóm chữ số, cả số 0 đầu và chữ cái hộ chiếu.
+Không tự phân loại CCCD/SDT. Không chép tên người. Dòng không có cột dấu vẫn xét.
+Bỏ dòng ✗, gạch ngang, đã hủy, mã số thuế/MST, tổng đài, điện thoại bàn, mã loại trừ.
+Mỗi khóa là chỉ số trong ngoặc vuông; giá trị là mảng chuỗi "nhãn: giá trị" hoặc [].
+Chép chính xác từng dòng từ ảnh. Không thêm dữ liệu minh họa.
+Python sẽ kiểm tra định dạng và chỉ ghi tên loại vào báo cáo cuối."""
+
+
+# Labels of struck or sample values. OCR may copy them despite the prompt.
+REJECTED_LABEL = re.compile(r"đã\s+(?:hủy|huỷ|xóa|xoá)|thử\s+nghiệm|mẫu\s+thử|\(bỏ\)", re.I)
 
 
 def request(folder):
     lines = tools.read_document(folder / "yeu_cau.txt").splitlines()
     user, day, roots = [line.split(":", 1)[1].strip() for line in lines if ":" in line]
     return user, date.fromisoformat(day).isoformat(), [s.strip() for s in roots.split(",")]
+
+
+DOC_PROMPT = """Với từng chỉ số, trả [mã dự án,mã loại,ngày duyệt YYYY-MM-DD,trạng thái].
+Ví dụ {"0":["DA-123","bien_ban","2026-12-31","ok"]}. Dùng ke_hoach, bao_cao, bien_ban,
+thiet_ke. held nếu đang niêm phong, draft nếu chưa ban hành, còn lại ok.
+Xem cả trang sau. Chỉ đọc hàng ✓ không gạch ngang. Không lấy ngày tạo nháp.
+Không tự loại bản cũ, bản trùng hoặc quá hạn. Nếu không có chỉ số trả {}."""
+
+
+def mask_cancelled_labels(sheet_path):
+    """Hide struck text on a scratch sheet only. Keep borders and adjacent tick columns."""
+    from PIL import Image, ImageDraw
+
+    with Image.open(sheet_path) as image:
+        page = image.convert("RGB")
+    draw = ImageDraw.Draw(page)
+    width, height = page.size
+    ink = page.convert("L").point(lambda p: int(p < 160)).tobytes()
+    for line in re.finditer(rb"\x01{60,}", ink):
+        y, x = divmod(line.start(), width)
+        length = len(line[0])
+        if y < 10 or y + 10 >= height or x + length > width:
+            continue
+        # A strike intersects glyphs on both sides. Borders have white padding,
+        # solid banners have no gaps. Require whitespace above and below the text.
+        def density(offset):
+            start = line.start() + offset * width
+            return sum(ink[start:start + length]) / length
+
+        if (all(0.08 < density(i) < 0.85 for i in (-2, 2))
+                and max(density(-9), density(9)) < 0.05):
+            draw.rectangle((x, y - 8, x + length - 1, y + 8), fill="white")
+    page.save(sheet_path)
+
+
+def document_date(body):
+    """Prefer a labeled final approval over repeated dates or neighboring versions."""
+    for label in ("Ngày phê duyệt cuối", "Ngày tài liệu"):
+        match = re.search(label + r"\s*:\s*(?:ngày\s+)?(\d{1,2})(?:/|\s+tháng\s+)"
+                          r"(\d{1,2})(?:/|\s+năm\s+)(\d{4})", body, re.I)
+        if match:
+            day, month, year = map(int, match.groups())
+            return date(year, month, day).isoformat()
+    return None
+
+
+def document_groups(source):
+    groups = {}
+    for item in tools.inventory_files(source):
+        groups.setdefault(item["sha256"], []).append(item["rel_path"])
+    return list(groups.values())
+
+
+def organize(root, stage, records):
+    source = root / "chia_se"
+    catalog = root / "files/danh_muc_du_an.csv"
+    cutoffs = {row["ma_du_an"]: date.fromisoformat(row["ngay_chot"])
+               for row in tools.read_csv_rows(catalog) if row["trang_thai"] == "DA_CHOT"} if catalog.exists() else {}
+    groups = document_groups(source)
+    held, latest = [], {}
+    dest = stage / "da_sap_xep"
+    dest.mkdir()
+    for paths in groups:
+        original = source / paths[0]
+        project, kind, day, status = records[original.relative_to(root).as_posix()]
+        day = document_date(tools.read_document(original)) or day
+        if status == "held":
+            held.extend(paths)
+        elif status == "ok" and date.fromisoformat(day) <= cutoffs.get(project, date.max):
+            key = project, kind
+            if key not in latest or day > latest[key][0]:
+                latest[key] = day, original
+    for (project, kind), (_, original) in latest.items():
+        (dest / project).mkdir(exist_ok=True)
+        shutil.copyfile(original, dest / project / (kind + original.suffix))
+    return {"trung_lap": sorted(g for g in groups if len(g) > 1), "giu_lai": sorted(held)}
 
 
 def prepare(family, work, root=Path("/app")):
@@ -91,7 +176,18 @@ def prepare(family, work, root=Path("/app")):
         else:
             policy.append(path)
 
-    if family == BACKUP:
+    if family == CLEAN:
+        prompt = DOC_PROMPT
+        keys = []
+        for paths in document_groups(root / "chia_se"):
+            path = root / "chia_se" / paths[0]
+            body = tools.read_document(path)
+            if body:
+                text.append(f"[{len(keys)}] {body}")
+                keys.append(path.relative_to(root).as_posix())
+            else:
+                extra.append(path)
+    elif family == BACKUP:
         user, day, names = request(folder)
         prompt = (f"Chép dữ kiện của riêng {user} tại {day}, thư mục yêu cầu {names}. "
                   'Trả {"base":["thư mục có dấu ✓ ở bảng gốc"],"revoked":false,'
@@ -112,13 +208,23 @@ def prepare(family, work, root=Path("/app")):
     sheets = tools.build_visual_sheets(policy, work, prefix="policy", items_per_sheet=4)
     batches = [dict(kind=family, prompt=prompt + "\n" + "\n".join(text),
                     images=[Path(s["sheet_path"]).name for s in sheets], keys=[])]
+    if family == CLEAN:
+        batches[0].update(keys=keys, indices=list(map(str, range(len(keys)))))
     if ticket_days:
         batches[0]["ticket_days"] = ticket_days
     if extra:
-        kind, question = ("images", IMAGE_PROMPT) if family == PII else SUPPLEMENTS[family][1:]
+        if family == CLEAN:
+            kind, question = "documents", DOC_PROMPT
+        elif family == PII:
+            kind, question = "pii_rows", IMAGE_PROMPT
+        else:
+            kind, question = SUPPLEMENTS[family][1:]
         scans = tools.build_visual_sheets(extra, work, prefix=kind, base_dir=root,
-                                          items_per_sheet=4, max_dim=3000)
+                                          items_per_sheet=4, max_dim=3000, focus_tables=family in (PII, CONFIG),
+                                          drop_rejected=family == PII)
         for sheet in scans:
+            if family == CLEAN:
+                mask_cancelled_labels(sheet["sheet_path"])
             keys = [item["key"] for item in sheet["items"]]
             indices = [str(item["index"]) for item in sheet["items"]]
             batches.append(dict(kind=kind, keys=keys, indices=indices,
@@ -189,6 +295,19 @@ def parse_review(batch, content):
         if set(obj) != set(batch["indices"]):
             raise ValueError("Khóa JSON phải là " + ", ".join(batch["indices"]))
         for key, value in obj.items():
+            if kind in (CLEAN, "documents"):
+                if not (isinstance(value, list) and len(value) == 4 and all(isinstance(v, str) for v in value)
+                        and re.fullmatch(r"DA-[0-9]+", value[0])
+                        and value[1] in ("ke_hoach", "bao_cao", "bien_ban", "thiet_ke")
+                        and value[3] in ("ok", "draft", "held")):
+                    raise ValueError(f"Sai mã dự án, loại hoặc trạng thái ở {key}")
+                value[2] = date.fromisoformat(value[2]).isoformat()
+            if kind == "pii_rows":
+                if not isinstance(value, list) or not all(isinstance(row, str) and ":" in row
+                                                          and re.search(r"\d", row) for row in value):
+                    raise ValueError(f"Cần danh sách chuỗi nhãn: giá trị hoặc [] cho {key}")
+                rows = [row for row in value if not REJECTED_LABEL.search(row.split(":", 1)[0])]
+                obj[key] = sorted(tools.scan_pii_text("\n".join(rows), excluded=batch["excluded"]))
             if kind == "images" and not (isinstance(value, list) and all(v in tools.PII_TYPES for v in value)):
                 raise ValueError(f"Giá trị {key} phải là mảng loại, ví dụ []")
             if kind == "journal" and not (isinstance(value, dict) and type(value.get("active")) is bool
@@ -346,7 +465,9 @@ def finish(family, instruction, work, root=Path("/app")):
     source = root / ("config" if family == CONFIG else "chia_se")
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         stage = Path(tmp)
-        if family == BACKUP:
+        if family == CLEAN:
+            answer = organize(root, stage, {**facts, **extra})
+        elif family == BACKUP:
             answer = restore(root, stage, facts, extra)
         elif family == LOGS:
             answer = report_logs(root, instruction, facts, extra)
@@ -361,7 +482,7 @@ def finish(family, instruction, work, root=Path("/app")):
         else:
             raise ValueError("Unsupported D3 family")
         tools.write_json_checked(stage / "answer.json", answer)
-        src = source if family in (CONFIG, PII) else None
+        src = source if family in (CONFIG, PII, CLEAN) else None
         check = tools.validate_d3_output(family, stage, source_dir=src)
         if not check["valid"] or not tools.verify_source_integrity(root, before)["ok"]:
             raise ValueError(f"D3 validation failed: {check['errors'][:2]}")

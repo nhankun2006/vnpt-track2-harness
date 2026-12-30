@@ -7,6 +7,125 @@ from team_agent import d3_batches as batches, d3_tools
 
 
 class ReviewTests(unittest.TestCase):
+    def test_mask_only_struck_label_on_review_copy(self):
+        from PIL import Image, ImageDraw
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sheet.png"
+            image = Image.new("RGB", (200, 80), "white")
+            draw = ImageDraw.Draw(image)
+            for y in (10, 34, 58):
+                draw.line((5, y, 180, y), fill="black")
+            for y in (22, 46):
+                for x in range(14, 110, 4):
+                    draw.line((x, y - 4, x, y + 4), fill="black")
+            draw.line((12, 22, 112, 22), fill="black", width=2)
+            image.save(path)
+            batches.mask_cancelled_labels(path)
+            with Image.open(path) as result:
+                self.assertEqual(result.getpixel((14, 22)), (255, 255, 255))
+                self.assertEqual(result.getpixel((14, 46)), (0, 0, 0))
+                self.assertEqual(result.getpixel((14, 34)), (0, 0, 0))
+
+    def test_document_date_ignores_draft_and_prioritizes_approval(self):
+        text = "Ngày tạo nháp: 01/01/2026. Ngày tài liệu: 05/02/2026"
+        self.assertEqual(batches.document_date(text), "2026-02-05")
+        self.assertEqual(batches.document_date(text + " (Ngày phê duyệt cuối: ngày 7 tháng 3 năm 2026)"),
+                         "2026-03-07")
+
+    def test_company_tax_label_does_not_hide_separate_phone(self):
+        for prefix in ("Mã số thuế (MST)", "MST nhà vận chuyển", "MST đơn vị"):
+            text = prefix + ": 0801234567"
+            self.assertEqual(d3_tools.scan_pii_text(text), set())
+            self.assertEqual(d3_tools.scan_pii_text(text + "; Di động: 0912345678"), {"SDT"})
+
+    def test_scan_focus_retains_data_grid_and_falls_back_for_unstructured_pages(self):
+        from PIL import Image, ImageDraw
+
+        cover = Image.new("RGB", (200, 300), "white")
+        form = cover.copy()
+        for y in range(20, 120, 15):
+            ImageDraw.Draw(form).line((10, y, 190, y), fill="black")
+        self.assertEqual(d3_tools.focus_scan_tables([cover]), [cover])
+        grid, = d3_tools.focus_scan_tables([cover, form, cover])
+        self.assertLess(grid.height, form.height)
+        self.assertEqual(grid.getpixel((50, 4)), (0, 0, 0))
+
+    def test_ocr_identifiers_are_classified_locally_with_exclusions(self):
+        batch = dict(kind="pii_rows", keys=["a", "b"], indices=["0", "1"], excluded=["P1234567"])
+        rows = {"0": ["Mã tham chiếu hiệu lực: 091 234 - 567 890", "Hộ chiếu: P1234567"],
+                "1": ["Mã số thuế: 0812345678", "Di động: +84 912 345 678", "Giấy tờ: C7654321"]}
+        self.assertEqual(batches.parse_review(batch, json.dumps(rows)),
+                         {"a": ["CCCD"], "b": ["HO_CHIEU", "SDT"]})
+
+    def test_crossed_rows_are_blanked_and_checked_rows_survive(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (400, 100), "white")
+        draw = ImageDraw.Draw(image)
+        for y in (10, 40, 70):
+            draw.line((10, y, 390, y), fill="black")
+        for x in (10, 300, 390):
+            draw.line((x, 10, x, 70), fill="black")
+        for top in (17, 47):
+            draw.text((20, top + 3), "0912345678", fill="black")
+            draw.rectangle((336, top, 352, top + 16), outline="black", width=2)
+        draw.line((340, 26, 343, 29), fill="black", width=2)
+        draw.line((343, 29, 348, 21), fill="black", width=2)
+        draw.line((340, 51, 348, 59), fill="black", width=2)
+        draw.line((340, 59, 348, 51), fill="black", width=2)
+        out, blanked = d3_tools.mask_rejected_rows(image)
+        self.assertEqual(blanked, 1)
+        self.assertEqual(out.crop((15, 45, 290, 65)).getextrema()[0], (255, 255))
+        self.assertLess(out.crop((15, 15, 290, 35)).getextrema()[0][0], 128)
+
+    def test_ocr_rows_with_cancelled_labels_are_ignored(self):
+        batch = dict(kind="pii_rows", keys=["a"], indices=["0"], excluded=[])
+        rows = {"0": ["Số thử nghiệm (bỏ): 031 642 285 031", "Số mẫu đã hủy: 001 531 470 698",
+                      "SDT thử nghiệm: 0982 182 425"]}
+        self.assertEqual(batches.parse_review(batch, json.dumps(rows)), {"a": []})
+
+    def test_missing_tax_code_does_not_hide_following_phone(self):
+        self.assertEqual(d3_tools.scan_pii_text("Mã số thuế không có, di động: 0912345678"), {"SDT"})
+
+    def test_clean_review_validates_paths_and_dates(self):
+        batch = dict(kind="documents", indices=["2"], keys=["chia_se/x.png"])
+        for row in [["../DA-1", "bao_cao", "2026-01-01", "ok"],
+                    ["DA-1", "../x", "2026-01-01", "ok"],
+                    ["DA-1", "bao_cao", "2026-02-30", "held"],
+                    ["DA-1", "bao_cao", "2026-02-03", "unknown"]]:
+            with self.assertRaises(ValueError):
+                batches.parse_review(batch, json.dumps({"2": row}))
+
+    def test_clean_dedup_cutoff_and_held_copies(self):
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as work:
+            root = Path(tmp)
+            (root / "files").mkdir()
+            (root / "files/danh_muc_du_an.csv").write_text(
+                "ma_du_an,trang_thai,ngay_chot\nDA-1,DA_CHOT,2026-02-02\n")
+            source = root / "chia_se"
+            (source / "nested").mkdir(parents=True)
+            for name in ("old", "current", "late", "hold", "draft"):
+                (source / (name + ".txt")).write_text(name)
+            (source / "nested/copy.txt").write_text("hold")
+            batches.prepare(batches.CLEAN, work, root)
+            batch, = json.loads((Path(work) / "d3-review.json").read_text())
+            self.assertEqual(len(batch["keys"]), 5)
+            rows = {"old": ("01", "ok"), "current": ("02", "ok"), "late": ("03", "ok"),
+                    "hold": ("04", "held"), "draft": ("02", "draft")}
+            response = {}
+            for i, path in enumerate(batch["keys"]):
+                day, state = rows[Path(path).stem]
+                response[str(i)] = ["DA-1", "bao_cao", "2026-02-" + day, state]
+            facts = batches.parse_review(batch, json.dumps(response))
+            (Path(work) / "d3-facts.json").write_text(json.dumps([facts, {}]))
+            batches.finish(batches.CLEAN, "", work, root)
+            out = root / "output"
+            self.assertEqual((out / "da_sap_xep/DA-1/bao_cao.txt").read_bytes(), b"current")
+            held = ["hold.txt", "nested/copy.txt"]
+            self.assertEqual(json.loads((out / "answer.json").read_text()),
+                             {"trung_lap": [held], "giu_lai": held})
+
     def test_wrong_sheet_or_incomplete_review_is_rejected(self):
         batch = {"kind": "images", "indices": ["4", "5"], "keys": ["a/a.png", "b/a.png"]}
         for bad in ('{"4":[]}', '{"0":[],"1":[]}', '{"4":[],"5":["unrecognized"]}'):
