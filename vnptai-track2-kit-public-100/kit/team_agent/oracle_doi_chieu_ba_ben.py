@@ -28,7 +28,7 @@ def reconcile(order, inv, amount, received, ledger, cutoff):
     elif amount != balance or balance < 0 or any(order[k] != inv[k] for k in ("price", "total")):
         reason = "LECH_DON_GIA"
     return dict(status="Từ chối" if reason else "Đã duyệt", reason_code=reason,
-                con_lai=balance, but_toan=list(used))
+                con_lai=balance, but_toan=sorted(used))
 
 
 def vouchers(site):
