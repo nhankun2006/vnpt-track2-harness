@@ -25,13 +25,33 @@ def amount(words):
     units = dict(zip(digits, range(10)), mốt=1, tư=4, lăm=5)
     scales = {"tỷ": 10**9, "triệu": 10**6, "nghìn": 1000, "ngàn": 1000}
     tokens = re.sub(r"( đồng( chẵn)?| chẵn)?[.!]*$", "", words.casefold().strip()).split()
-    # OCR sometimes swaps a tone mark. Recover only unambiguous scale words,
-    # never digits (e.g. "bảy" and "bay" should not be interchangeable).
+    # OCR sometimes swaps a tone mark. Recover only unambiguous scale/structural
+    # words, never bare digit words (e.g. "bảy" and "bay" stay distinct). A token
+    # with an apostrophe marking a dropped tone (e.g. "bo'n") may be recovered.
     def plain(word):
         return "".join(c for c in unicodedata.normalize("NFD", word) if not unicodedata.combining(c))
 
     scale_words = {plain(word): word for word in scales}
-    tokens = [scale_words.get(plain(word), word) for word in tokens]
+    structure = {plain(word): word for word in ("trăm", "mười", "lẻ", "linh")}
+    digit_words = set(digits) | set(units)
+
+    def canonical(word):
+        raw = word.strip()
+        bare = raw.replace("'", "").replace("’", "").replace("`", "")
+        if raw in digit_words:
+            return raw
+        key = plain(bare)
+        if key in scale_words:
+            return scale_words[key]
+        if key in structure:
+            return structure[key]
+        if ("'" in raw or "’" in raw or "`" in raw) and key:
+            matches = [item for item in digit_words if plain(item) == key]
+            if len(matches) == 1:
+                return matches[0]
+        return raw
+
+    tokens = [canonical(word) for word in tokens]
     total, limit = 0, 10**12
     group = []
     for token in tokens + [None]:
@@ -52,7 +72,7 @@ def amount(words):
         if group and group[0] == "mười":
             value += 10
             group = group[1:]
-        elif len(group) >= 2 and group[1] == "mươi":
+        elif len(group) >= 2 and group[1] in ("mươi", "mười"):
             value += digits.index(group[0]) * 10
             group = group[2:]
         if len(group) > 1 or (group and group[0] not in units):

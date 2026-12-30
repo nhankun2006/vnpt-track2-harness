@@ -21,6 +21,7 @@ class VoucherTest(unittest.TestCase):
         self.assertEqual(vouchers.amount("Ba triều hai trăm nghìn đồng"), 3200000)
         self.assertEqual(vouchers.amount("Hai mươi mốt triệu bốn trăm năm mươi nghìn đồng"), 21450000)
         self.assertEqual(vouchers.amount("Một trăm mười nghìn đồng"), 110000)
+        self.assertEqual(vouchers.amount("Hai mưoi ba trieu bo'n trăm năm mươi nghìn đồng"), 23450000)
         self.assertFalse(vouchers.recognize("nhập phiếu thu viết tay theo số tiền bằng số"))
 
     def test_conservative_middle_name_review(self):
