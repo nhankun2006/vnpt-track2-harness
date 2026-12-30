@@ -890,3 +890,92 @@ class VoucherWorkflowTests(unittest.TestCase):
         m = self._run_scale_scenario(10, page_size=8, show_pager=False, test_recovery=False)
         print("SCALE_10:", m)
         self.assertEqual(m["detail_sheets"], 3)
+
+    def test_detect_layout_sidebar_and_bordered_table_listing(self):
+        from team_agent import d1_visual as visual
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sidebar_list.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            # Dark left sidebar + top bar simulating live desktop theme
+            draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+            draw.text((24, 30), "Menu", fill="#f8fafc")
+            draw.text((24, 80), "Vouchers", fill="#cbd5e1")
+            draw.text((24, 120), "Reports", fill="#cbd5e1")
+            # Outer card border + bordered multi-row voucher table
+            table_x0, table_y0, table_x1, table_y1 = 248, 96, 1240, 326
+            draw.rectangle((table_x0, table_y0, table_x1, table_y1), outline="#64748b", width=1)
+            for cx in (380, 560, 760, 960):
+                draw.line((cx, table_y0, cx, table_y1), fill="#64748b", width=1)
+            row_ys = [100, 146, 192, 238, 284]
+            for ry in row_ys:
+                draw.line((table_x0, ry + 42, table_x1, ry + 42), fill="#94a3b8", width=1)
+            headers = ("Code", "Dept", "Amount", "Status", "Action")
+            for x, label in zip((260, 395, 575, 775, 975), headers):
+                draw.text((x, row_ys[0] + 12), label, fill="#0f172a")
+            sample_rows = [
+                ("PC-4501", "Sales", "1.200.000", "Pending", "Open"),
+                ("PC-4502", "Tech", "2.500.000", "Pending", "Open"),
+                ("PC-4503", "Sales", "3.100.000", "Approved", "View"),
+                ("PC-4504", "Ops", "950.000", "Pending", "Open"),
+            ]
+            for ry, cols in zip(row_ys[1:], sample_rows):
+                for x, text in zip((260, 395, 575, 775, 975), cols):
+                    fill = "#1d4ed8" if text in ("Open", "View") else "#111827"
+                    draw.text((x, ry + 12), text, fill=fill)
+            im.save(path)
+
+            layout = visual.detect_layout(path, listing=True)
+            self.assertGreaterEqual(len(layout), 5, layout)
+            for rid, cols in layout.items():
+                self.assertGreaterEqual(len(cols), 4, (rid, cols))
+
+    def test_detect_layout_sidebar_and_bordered_detail_fields(self):
+        from team_agent import d1_visual as visual
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sidebar_detail.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+            draw.text((24, 30), "Menu", fill="#f8fafc")
+            draw.rectangle((250, 80, 1220, 560), fill="#ffffff", outline="#64748b", width=1)
+            draw.text((280, 110), "PC-4501", fill="#0f172a")
+            draw.text((280, 150), "Sales", fill="#0f172a")
+            draw.text((280, 190), "1.200.000", fill="#0f172a")
+            draw.rectangle((280, 250, 420, 286), fill="#15803d")
+            draw.text((312, 262), "Approve", fill="#ffffff")
+            draw.rectangle((450, 250, 590, 286), fill="#b91c1c")
+            draw.text((488, 262), "Reject", fill="#ffffff")
+            im.save(path)
+
+            fields = visual.detect_layout(path, listing=False)
+            self.assertTrue(any(k.startswith("F") for k in fields), fields)
+            self.assertTrue(any(k.startswith("B") for k in fields), fields)
+
+    def test_discover_returns_rows_and_clear_errors_for_bad_row_id_and_unconfirmed_pdf(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            desk = ScreenshotDesktop(root)
+            opts = {"work_dir": root}
+            with patch.object(tools, "gui_client", return_value=desk):
+                first = gui.discover_gui_task(
+                    instruction="Hãy xử lý **tất cả phiếu chi của Funding** đang chờ duyệt.", **opts
+                )
+                self.assertIn("rows", first)
+                self.assertIsInstance(first["rows"], dict)
+                self.assertTrue(first["rows"], first)
+                gui.discover_gui_task(policy_link=[100, 100], **opts)
+                with self.assertRaisesRegex(ValueError, "Do NOT call g\\.mark_pdf_opened"):
+                    gui.collect_voucher_evidence(**opts)
+                listing = gui.discover_gui_task(policy_evidence="MISSING_STAMP", pages_read=1, **opts)
+                self.assertTrue(listing["rows"], listing)
+                bad_roster = {
+                    "department": "Funding",
+                    "complete": True,
+                    "columns": {"code_box": "C1", "department_box": "C2", "pending_box": "C3"},
+                    "rows": [{"code": "PC-101", "row_id": "L14", "list_index": listing["list_index"]}],
+                }
+                with self.assertRaisesRegex(ValueError, "unknown row_id 'L14'.*available rows"):
+                    gui.collect_voucher_evidence(bad_roster, **opts)

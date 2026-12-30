@@ -22,4 +22,4 @@ print(r.format_plan_summary(res))
 if res["ok"] and not res["warnings"]:
     print(r.commit_and_verify_web_task(res["plan_path"])["verify"])
 ```
-Commit kiểm tra tồn kho, chứng từ và chạy `d1_tools.validate_d1_output`. Nếu ERP đã xác minh nhưng lỗi file, gọi lại cùng plan với `verify_only=True`.
+Commit kiểm tra tồn kho, chứng từ và chạy `d1_tools.validate_d1_output`. Kể cả với biên bản PDF (`rows=None`), **luôn** chạy `resolve_stocktake` rồi `commit_and_verify_web_task`; tuyệt đối không tự ghi `/app/output/answer.json` khi chưa POST phiếu điều chỉnh lên ERP. Nếu ERP đã xác minh nhưng lỗi file, gọi lại cùng plan với `verify_only=True`.

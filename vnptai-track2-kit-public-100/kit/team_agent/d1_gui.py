@@ -148,6 +148,7 @@ def discover_gui_task(*, policy_link=None, policy_evidence=None, pages_read=None
     _save(work_dir, state)
     return {"screen": shot["path"], "grid": shot["grid_path"], "list_index": idx,
             "marked": layout["marked"], "policy_links": list(state.get("policy_links", {})),
+            "rows": {rid: list(cols) for rid, cols in layout["candidates"].items()},
             "department": state["target"]["department"]}
 
 
@@ -219,7 +220,13 @@ def _roster(state, roster):
             raise ValueError(f"{code}: invalid list screenshot index")
         sample = state["list_screens"][index]
         if "row_id" in row:
-            layout = state["list_layouts"][index][row["row_id"]]
+            available = state["list_layouts"][index]
+            if row["row_id"] not in available:
+                raise ValueError(
+                    f"{code}: unknown row_id {row['row_id']!r}; "
+                    f"available rows on list_index={index}: {list(available)}"
+                )
+            layout = available[row["row_id"]]
             row = {**row, **_select({**roster.get("columns", {}), **row.get("columns", {})}, layout)}
         for key in ("code_box", "department_box", "pending_box"):
             visual.template(sample, row[key])
@@ -290,9 +297,14 @@ def collect_voucher_evidence(roster=None, *, back_actions=None, seek_actions=Non
     """Lock the annotated pending roster, open target rows, and batch the evidence screenshots."""
     state = _load(work_dir)
     gc = tools.gui_client(work_dir=work_dir)
-    gc.require_pdf_opened()
     if not state["policy_read"]:
+        if state["pages"]:
+            raise ValueError(
+                f"Policy PDF not confirmed yet. Do NOT call g.mark_pdf_opened(); "
+                f"call g.discover_gui_task(policy_evidence='<short policy quote>', pages_read={len(state['pages'])}) first."
+            )
         raise ValueError("Confirm policy with discover_gui_task before collecting evidence")
+    gc.require_pdf_opened()
     if roster is not None:
         if roster.get("audit_id") is not None:
             audit = state.get("audit")

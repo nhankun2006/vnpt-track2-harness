@@ -1201,10 +1201,25 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None, str
         seen_pairs: set[tuple[str, str]] = set()
         for l_idx, line in enumerate(raw_lines, start=1):
             if isinstance(line, dict):
-                order = str(_dict_get_any(line, ("order", "don_mua", "po", "so_don_mua"), "") or "").strip()
-                sku = re.sub(r"\s*-\s*", "-", str(_dict_get_any(line, ("sku", "ma_hang"), "") or "").strip())
-                actual_raw = _dict_get_any(line, ("actual", "thuc_nhan", "received"))
-                broken_raw = _dict_get_any(line, ("broken", "hong", "damaged"), ... if strict else 0)
+                order = str(_dict_get_any(
+                    line,
+                    ("order", "don_mua", "ma_don", "ma_don_mua", "po", "po_code", "so_don", "so_don_mua"),
+                    "",
+                ) or "").strip()
+                sku = re.sub(
+                    r"\s*-\s*",
+                    "-",
+                    str(_dict_get_any(line, ("sku", "ma_hang", "ma_sp"), "") or "").strip(),
+                )
+                actual_raw = _dict_get_any(
+                    line,
+                    ("actual", "thuc_nhan", "received", "so_luong_thuc_nhan", "sl_thuc_nhan"),
+                )
+                broken_raw = _dict_get_any(
+                    line,
+                    ("broken", "hong", "damaged", "so_luong_hong", "sl_hong"),
+                    ... if strict else 0,
+                )
             elif isinstance(line, (list, tuple)) and len(line) in (3, 4):
                 order = str(line[0] or "").strip()
                 sku = re.sub(r"\s*-\s*", "-", str(line[1] or "").strip())
@@ -1215,7 +1230,10 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None, str
                 continue
 
             if not order or not sku or (strict and not re.fullmatch(r"DMH-\d+", order)):
-                errors.append(f"Note {n_idx} ({ref}) line {l_idx}: missing order or sku")
+                errors.append(
+                    f"Note {n_idx} ({ref}) line {l_idx}: missing order or sku "
+                    "(accepted keys: order/ma_don, sku/ma_hang, actual/thuc_nhan, broken/hong)"
+                )
                 continue
             try:
                 actual = parse_vnd_int(actual_raw)

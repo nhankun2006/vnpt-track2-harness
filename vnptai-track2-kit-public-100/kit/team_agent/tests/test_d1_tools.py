@@ -589,6 +589,31 @@ class ValidatorAndIntegrityTests(unittest.TestCase):
             d1_tools.write_json_checked(p, {"da_doi_gia_ban": ["SP123"], "giu_gia_ban": []})
             self.assertFalse(d1_tools.validate_d1_output("d1.cap-nhat-gia-hang-loat", p, files_dir=files_dir, before_hashes=before)["valid"])
 
+    def test_normalize_delivery_notes_vietnamese_aliases(self):
+        raw = [
+            {
+                "source": "phieu_giao_01.png",
+                "ref": "1972/26/GH-NS",
+                "vendor": "Nam Son",
+                "tax": "0465042665",
+                "final": False,
+                "lines": [
+                    {"ma_don": "DMH-6234", "sku": "LED-DL-9", "thuc_nhan": 20, "hong": 0},
+                    {"ma_don_mua": "DMH-6234", "ma_hang": "LED-T8-22", "so_luong_thuc_nhan": 100, "so_luong_hong": 2},
+                ],
+            }
+        ]
+        res = d1_tools.normalize_delivery_notes(raw, expected_count=1, strict=True)
+        self.assertTrue(res["valid"], res)
+        lines = res["notes"][0]["lines"]
+        self.assertEqual(lines[0], {"order": "DMH-6234", "sku": "LED-DL-9", "actual": 20, "broken": 0})
+        self.assertEqual(lines[1], {"order": "DMH-6234", "sku": "LED-T8-22", "actual": 100, "broken": 2})
+
+        bad = [{"ref": "PG-1", "vendor": "A", "tax": "0123", "final": False, "lines": [{"foo": "DMH-1", "sku": "X", "actual": 1}]}]
+        res_bad = d1_tools.normalize_delivery_notes(bad)
+        self.assertFalse(res_bad["valid"])
+        self.assertIn("order/ma_don", res_bad["errors"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

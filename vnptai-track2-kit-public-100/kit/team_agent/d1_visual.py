@@ -188,6 +188,85 @@ def _runs(mask, *, gap=0):
     return [(int(group[0]), int(group[-1]) + 1) for group in groups]
 
 
+def _content_x_bounds(gray):
+    """Trim solid left/right sidebars whose column medians differ from the main canvas."""
+    import numpy as np
+
+    h, w = gray.shape
+    if w < 400 or h < 200:
+        return 0, w
+    sample = gray[h // 5:(4 * h) // 5, :]
+    col_med = np.median(sample, axis=0).astype(np.float32)
+    main_bg = float(np.median(col_med))
+    diff = np.abs(col_med - main_bg) >= 30
+    runs = _runs(diff, gap=1)
+    x0, x1 = 0, w
+    if runs and runs[0][0] <= 6 and 40 <= runs[0][1] - runs[0][0] <= int(w * 0.4):
+        x0 = runs[0][1]
+    if runs and runs[-1][1] >= w - 6 and 40 <= runs[-1][1] - runs[-1][0] <= int(w * 0.4) and runs[-1][0] > x0:
+        x1 = runs[-1][0]
+    return (x0, x1) if x1 - x0 >= 100 else (0, w)
+
+
+def _strip_tall_vertical_runs(mask, max_height=48):
+    """Remove contiguous vertical strokes (table/card borders, scrollbars) taller than text/buttons."""
+    import numpy as np
+
+    padded = np.zeros((mask.shape[0] + 2, mask.shape[1]), dtype=bool)
+    padded[1:-1] = mask
+    diff = np.diff(padded.astype(np.int8), axis=0)
+    sy, sx = np.nonzero(diff == 1)
+    ey, ex = np.nonzero(diff == -1)
+    if not len(sy):
+        return mask
+    si = np.lexsort((sy, sx))
+    ei = np.lexsort((ey, ex))
+    sy, sx = sy[si], sx[si]
+    ey, ex = ey[ei], ex[ei]
+    tall = (ey - sy) >= max_height
+    if not np.any(tall):
+        return mask
+    out = mask.copy()
+    for y0, y1, x in zip(sy[tall], ey[tall], sx[tall]):
+        out[y0:y1, x] = False
+    return out
+
+
+def _strip_thin_horizontal_rules(mask, min_width=120, max_thickness=4):
+    """Remove wide thin horizontal dividers while keeping taller filled buttons/banners."""
+    import numpy as np
+
+    padded = np.zeros((mask.shape[0], mask.shape[1] + 2), dtype=bool)
+    padded[:, 1:-1] = mask
+    diff = np.diff(padded.astype(np.int8), axis=1)
+    sy, sx = np.nonzero(diff == 1)
+    ey, ex = np.nonzero(diff == -1)
+    if not len(sx):
+        return mask
+    wide_runs = (ex - sx) >= min_width
+    if not np.any(wide_runs):
+        return mask
+    wide = np.zeros_like(mask, dtype=bool)
+    for y, x0, x1 in zip(sy[wide_runs], sx[wide_runs], ex[wide_runs]):
+        wide[y, x0:x1] = True
+    vp = np.zeros((wide.shape[0] + 2, wide.shape[1]), dtype=bool)
+    vp[1:-1] = wide
+    vdiff = np.diff(vp.astype(np.int8), axis=0)
+    vsy, vsx = np.nonzero(vdiff == 1)
+    vey, vex = np.nonzero(vdiff == -1)
+    si = np.lexsort((vsy, vsx))
+    ei = np.lexsort((vey, vex))
+    vsy, vsx = vsy[si], vsx[si]
+    vey, vex = vey[ei], vex[ei]
+    thin = (vey - vsy) <= max_thickness
+    if not np.any(thin):
+        return mask
+    out = mask.copy()
+    for y0, y1, x in zip(vsy[thin], vey[thin], vsx[thin]):
+        out[y0:y1, x] = False
+    return out
+
+
 @lru_cache(maxsize=32)
 def _detect_layout_cached(path, modified, size, listing, links_key):
     """Group text into bands and fields; separate links and filled-control labels."""
@@ -195,21 +274,35 @@ def _detect_layout_cached(path, modified, size, listing, links_key):
 
     gray = _pixels(path, modified, size)
     height, width = gray.shape
+    x0_bound, x1_bound = _content_x_bounds(gray)
+    content_w = max(1, x1_bound - x0_bound)
     # A row-wise background model tolerates zebra rows, dark chrome, and thin borders.
-    bg = np.median(gray[:, :width:8], axis=1).astype(np.int16)
-    fg = np.abs(gray.astype(np.int16) - bg[:, None]) >= 44
-    density = fg.sum(axis=1)
-    active = (density >= 4) & (density < width * 0.72)
+    step = max(1, min(4, content_w))
+    bg = np.median(gray[:, x0_bound:x1_bound:step], axis=1).astype(np.int16)
+    canvas_bg = int(np.median(bg[height // 10:max(height // 10 + 1, (9 * height) // 10)]))
+    # A wide horizontal table/card border shifts row_bg itself; restore canvas_bg on thin rule rows
+    # so both vertical border crossings and horizontal rules stay contiguous before filtering.
+    for rtop, rbot in _runs(np.abs(bg - canvas_bg) >= 24, gap=0):
+        if rbot - rtop <= 4:
+            bg[rtop:rbot] = canvas_bg
+    fg = np.zeros_like(gray, dtype=bool)
+    fg[:, x0_bound:x1_bound] = np.abs(gray[:, x0_bound:x1_bound].astype(np.int16) - bg[:, None]) >= 44
+    clean_fg = (
+        _strip_tall_vertical_runs(fg, max_height=48)
+        & _strip_thin_horizontal_rules(fg, min_width=120, max_thickness=4)
+    )
+    density = clean_fg.sum(axis=1)
+    active = (density >= 4) & (density < content_w * 0.72)
     rows, fields = {}, {}
     for top, bottom in _runs(active, gap=1):
-        if not 5 <= bottom - top <= 43:
+        if not 5 <= bottom - top <= 56:
             continue
-        spans = _runs(fg[top:bottom].any(axis=0), gap=max(4, (bottom - top) // 2))
+        spans = _runs(clean_fg[top:bottom].any(axis=0), gap=max(4, (bottom - top) // 2))
         boxes = []
         for left, right in spans:
             if not 6 <= right - left <= width * 0.65:
                 continue
-            block = fg[top:bottom, left:right]
+            block = clean_fg[top:bottom, left:right]
             local_y = np.flatnonzero(block.any(axis=1))
             if len(local_y) < 5:
                 continue
