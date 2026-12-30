@@ -19,7 +19,7 @@ info = d1_resolvers.discover_web_task(
 )
 print(d1_resolvers.format_discovery_summary(info))
 ```
-Tự động: nhận diện skin, chụp hash `/app/files`, đọc `quy_trinh_nhap_kho.pdf`, đọc toàn bộ phiếu giao PDF + prefetch các đơn mua `DMH-...` (hoặc tạo sẵn ảnh phóng to 1.5× trong `VIEW_IMAGES` và crop `header`/`table`/`footer` trong `crop_paths` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
+Tự động: nhận diện skin (tự probe server nếu `base_url` thiếu `/quan-ly`, `/erp` hay `/admin`), chụp hash `/app/files`, đọc `quy_trinh_nhap_kho.pdf`, đọc toàn bộ phiếu giao PDF + prefetch các đơn mua `DMH-...` (hoặc tạo sẵn ảnh phóng to 1.5× trong `VIEW_IMAGES` và crop `header`/`table`/`footer` trong `crop_paths` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
 
 ### Bước 2 — Xem ảnh phiếu giao (chỉ khi `DOC_MODE: png_delivery`)
 Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES` (tối đa 4 ảnh/lượt). Lấy cột viết tay **Thực nhận** và **Hỏng** (không lấy cột in sẵn `Số lượng giao`; ô trống/`—` là `0`). Giữ số 0 đầu MST. Nếu vùng nào mờ, xem thêm path tương ứng trong `crop_paths`.
@@ -40,9 +40,10 @@ policy_params = {
     "include_total_value": False,                   # True CHỈ khi đề yêu cầu tong_gia_tri_nhap
 }
 res = d1_resolvers.resolve_delivery_notes("/tmp/d1_snapshot.json", raw_notes, policy_params)
-print(res)
+print(d1_resolvers.format_plan_summary(res))
 assert res["ok"], res["errors"]
 ```
+Dùng `format_plan_summary(res)` (khóa chuẩn `"preview"`). Nếu `res["ok"] == True`, gọi thẳng Bước 4 ngay.
 
 ### Bước 4 — Commit, tự động `xac_nhan=1` (#51), Verify đơn mua & Xuất `answer.json`
 ```python

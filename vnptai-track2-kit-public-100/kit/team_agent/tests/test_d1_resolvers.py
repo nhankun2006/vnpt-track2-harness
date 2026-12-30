@@ -789,7 +789,319 @@ class PolicyTruncationSafetyTests(unittest.TestCase):
                         "policy_digest": digest,
                     }
                 )
-                self.assertLess(len(summary), 2900)
+                self.assertLess(len(summary), 3000)
+
+    def test_s0101_2506_char_policy_is_not_truncated(self):
+        """Reproduces jobs/d1-hybrid-test s0101 S02-S06 where 2506-char policy lost final 'mục 4.'."""
+        with TemporaryDirectory() as tmp:
+            pdf = Path(tmp) / "quy_che_dinh_gia_ban.pdf"
+            body = (
+                "QUY CHE DINH GIA BAN\n"
+                + ("1. Mo ta quy che dai.\n" * 6)
+                + ("2. Noi dung chi tiet quy tac tinh gia.\n" * 58)
+                + "6. Bao cao. Ghi kem ma ly do o muc 4."
+            )
+            _make_minimal_pdf(pdf, body)
+            raw = d1_tools.read_pdf_text(pdf, layout=False)["text"]
+            self.assertGreaterEqual(len(raw), 2450)
+            self.assertLessEqual(len(raw), 2650)
+            digest = d1_resolvers._compact_policy_text(raw, max_chars=2550)
+            self.assertNotIn("Xem tiep", digest)
+            self.assertIn("muc 4.", digest)
+            summary = d1_resolvers.format_discovery_summary(
+                {
+                    "family": "d1.cap-nhat-gia-hang-loat",
+                    "skin": "/",
+                    "origin": "http://shop.local:8080",
+                    "snapshot_path": "/tmp/d1_snapshot.json",
+                    "counts": {"products": 2023, "pages": 81},
+                    "document_mode": "png_notice",
+                    "image_paths": ["/app/files/thong_bao_gia/a.png"],
+                    "policy_char_count": len(raw),
+                    "policy_page_count": 2,
+                    "policy_digest": digest,
+                }
+            )
+            self.assertLess(len(summary), 3000)
+            self.assertIn("muc 4.", summary)
+            self.assertNotIn("read_pdf_chunk", summary)
+
+        # Also check the real public s0101 PDF when available (read-only).
+        s0101_pdf = PUBLIC / "d1.cap-nhat-gia-hang-loat.s0101/environment/files/quy_che_dinh_gia_ban.pdf"
+        if s0101_pdf.is_file():
+            raw_real = d1_tools.read_pdf_text(s0101_pdf, layout=False)["text"]
+            digest_real = d1_resolvers._compact_policy_text(raw_real, max_chars=2550)
+            self.assertNotIn("Xem tiep", digest_real)
+            self.assertIn("mục 4.", digest_real)
+            summary_real = d1_resolvers.format_discovery_summary(
+                {
+                    "family": "d1.cap-nhat-gia-hang-loat",
+                    "skin": "/",
+                    "origin": "http://shop.local:8080",
+                    "snapshot_path": "/tmp/d1_snapshot.json",
+                    "counts": {"products": 2023, "pages": 81},
+                    "document_mode": "png_notice",
+                    "image_paths": [
+                        "/app/files/thong_bao_gia/thong_bao_dieu_chinh_gia.png",
+                        "/tmp/d1_work/notice_crops/01___top.png",
+                        "/tmp/d1_work/notice_crops/01___bottom.png",
+                    ],
+                    "policy_char_count": len(raw_real),
+                    "policy_page_count": 2,
+                    "policy_digest": digest_real,
+                }
+            )
+            self.assertLess(len(summary_real), 3000)
+            self.assertIn("mục 4.", summary_real)
+            self.assertNotIn("read_pdf_chunk", summary_real)
+
+
+class HybridPatchRegressionTests(unittest.TestCase):
+    def test_auto_probe_skin_when_base_url_omits_suffix(self):
+        """Reproduces jobs/d1-hybrid-test s0103: bare http://shop.local:8080 on /quan-ly server."""
+        cases = (
+            ("quan_ly_redirect", "/quan-ly"),
+            ("quan_ly_html_links", "/quan-ly"),
+            ("erp_html_links", "/erp"),
+            ("spa_root", "/"),
+        )
+        for mode, expected_skin in cases:
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                product = {
+                    "sku": "SP773139",
+                    "name": "Sua bot",
+                    "unit": "hop",
+                    "category": "Sua",
+                    "supplier": "NCC Phuoc Loc",
+                    "supplier_sku": "PL01",
+                    "status": "Đang bán",
+                    "cost": 400000,
+                    "price": 500000,
+                }
+
+                class ProbeHandler(BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def _send(self, code, body, ctype="text/html; charset=utf-8", location=None):
+                        raw = body.encode("utf-8") if isinstance(body, str) else body
+                        self.send_response(code)
+                        self.send_header("Content-Type", ctype)
+                        if location:
+                            self.send_header("Location", location)
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_GET(self):
+                        parsed = urlsplit(self.path)
+                        if parsed.path == "/":
+                            if mode == "quan_ly_redirect":
+                                self._send(302, "", location="/quan-ly")
+                            elif mode == "quan_ly_html_links":
+                                self._send(200, "<html><body><a href='/quan-ly/hang-hoa'>Hang hoa</a></body></html>")
+                            elif mode == "erp_html_links":
+                                self._send(200, "<html><body><a href='/erp?m=hang-hoa'>Hang hoa</a></body></html>")
+                            else:
+                                self._send(200, "<html><body>Đang tải ứng dụng…<script src='/app.js'></script></body></html>")
+                        elif parsed.path == "/quan-ly" and mode.startswith("quan_ly"):
+                            self._send(200, "<html><body><a href='/quan-ly/hang-hoa'>Hang hoa</a></body></html>")
+                        elif parsed.path == "/quan-ly/hang-hoa" and mode.startswith("quan_ly"):
+                            html = (
+                                "<table><tr><th>Mã</th><th>Tên</th><th>ĐVT</th><th>Nhóm</th><th>NCC</th><th>MNCC</th><th>GN</th><th>GB</th><th>TT</th></tr>"
+                                f"<tr><td>{product['sku']}</td><td>{product['name']}</td><td>{product['unit']}</td>"
+                                f"<td>{product['category']}</td><td>{product['supplier']}</td><td>{product['supplier_sku']}</td>"
+                                f"<td>{product['cost']}</td><td>{product['price']}</td><td>{product['status']}</td></tr></table>"
+                            )
+                            self._send(200, html)
+                        elif parsed.path == "/erp" and mode == "erp_html_links":
+                            qs = parse_qs(parsed.query)
+                            if qs.get("m") == ["hang-hoa"]:
+                                html = (
+                                    "<span class='dem'>1</span>"
+                                    "<table><tr><th>M</th><th>T</th><th>D</th><th>N</th><th>NCC</th><th>MNCC</th><th>TT</th><th>GN</th><th>GB</th></tr>"
+                                    f"<tr><td>{product['sku']}</td><td>{product['name']}</td><td>{product['unit']}</td>"
+                                    f"<td>{product['category']}</td><td>NCC-1 - {product['supplier']}</td><td>{product['supplier_sku']}</td>"
+                                    f"<td><span title='{product['status']}'>DB</span></td>"
+                                    f"<td><input name='GN[{product['sku']}]' value='{product['cost']}'></td>"
+                                    f"<td><input name='GB[{product['sku']}]' value='{product['price']}'></td></tr></table>"
+                                )
+                                self._send(200, html)
+                            else:
+                                self._send(200, "<html><body><a href='/erp?m=hang-hoa'>Hang hoa</a></body></html>")
+                        elif parsed.path == "/api/v1/products" and mode == "spa_root":
+                            item = {
+                                "sku": product["sku"],
+                                "name": product["name"],
+                                "unit": product["unit"],
+                                "category": product["category"],
+                                "supplierName": product["supplier"],
+                                "supplierSku": product["supplier_sku"],
+                                "status": product["status"],
+                                "cost": product["cost"],
+                                "price": product["price"],
+                            }
+                            self._send(200, json.dumps({"items": [item], "total": 1, "nextOffset": None}), "application/json")
+                        else:
+                            self._send(404, "not found")
+
+                root = Path(tmp)
+                files_dir = root / "files"
+                _make_minimal_pdf(files_dir / "quy_che_dinh_gia_ban.pdf", "QUY CHE")
+                cookie_file = root / ".session"
+                cookie_file.write_text("session=probe", encoding="utf-8")
+                snap_path = root / "snap.json"
+
+                with _ServerFixture(ProbeHandler) as srv:
+                    # Pass BARE origin without /quan-ly or /erp!
+                    info = d1_resolvers.discover_web_task(
+                        "d1.cap-nhat-gia-hang-loat",
+                        srv.url,
+                        cookie_file=cookie_file,
+                        files_dir=files_dir,
+                        snapshot_path=snap_path,
+                        work_dir=root / "work",
+                    )
+                    self.assertEqual(info["skin"], expected_skin)
+                    self.assertEqual(info["counts"]["products"], 1)
+                    snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                    self.assertEqual(snap["skin"], expected_skin)
+                    self.assertTrue(snap["base_url"].endswith(expected_skin))
+
+    def test_preview_key_and_format_plan_summary_all_resolvers(self):
+        """Reproduces s0101 S07 where model printed res.get('preview', []) and got empty stdout."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_snap = {
+                "skin": "/erp",
+                "base_url": "http://shop.local:8080/erp",
+                "files_before_hashes": {},
+                "catalog": {
+                    "SP01": {
+                        "sku": "SP01", "name": "A", "unit": "c", "category": "Cat",
+                        "supplier": "NCC", "supplier_sku": "S1", "status": "Đang bán",
+                        "cost": 10000, "price": 12000,
+                    }
+                },
+            }
+            pr = d1_resolvers.resolve_price_updates(
+                p_snap, [{"supplier_sku": "S1", "raw_value": "12000"}],
+                {"mode": "supplier_notice", "supplier": "NCC", "margins": {"Cat": 20}, "rounding_step": 1000},
+                plan_path=root / "p.json",
+            )
+            self.assertTrue(pr["ok"])
+            self.assertEqual(pr["preview"], pr["targets_preview"])
+            self.assertEqual(len(pr["preview"]), 1)
+            ps = d1_resolvers.format_plan_summary(pr)
+            self.assertLess(len(ps), 1500)
+            self.assertIn("OK: True", ps)
+            self.assertIn("SP01", ps)
+            self.assertIn("commit_and_verify_web_task", ps)
+
+            s_snap = {
+                "skin": "/erp", "base_url": "http://shop.local:8080/erp",
+                "warehouse": "KHO-A", "cutoff_date": "2026-11-30", "count_ref": "BB-1",
+                "inventory": {"M1": {"sku": "M1", "quantity": 100, "category": "G", "unit_cost": 1000}},
+                "movements_after_cutoff": {}, "prior_adjustments": {}, "files_before_hashes": {},
+            }
+            sr = d1_resolvers.resolve_stocktake(
+                s_snap, [[1, "M1", 95, ""]], {"loss_rates": {"G": "1"}}, plan_path=root / "s.json"
+            )
+            self.assertTrue(sr["ok"])
+            self.assertEqual(len(sr["preview"]), 1)
+            self.assertIn("M1", d1_resolvers.format_plan_summary(sr))
+
+            d_snap = {
+                "skin": "/erp", "base_url": "http://shop.local:8080/erp", "files_before_hashes": {},
+                "orders": {
+                    "DMH-1": {
+                        "id": "DMH-1", "status": "Chờ giao", "warehouse": "KHO-A",
+                        "vendor": "NCC", "tax": "0101", "receipts": [],
+                        "lines": {"M1": {"ordered": 10, "received": 0, "unit_price": 1000}},
+                    }
+                },
+            }
+            dr = d1_resolvers.resolve_delivery_notes(
+                d_snap, {"notes": [{"ref": "PG-1", "vendor": "NCC", "tax": "0101", "final": False, "lines": [["DMH-1", "M1", 8, 0]]}]},
+                {}, plan_path=root / "d.json",
+            )
+            self.assertTrue(dr["ok"])
+            self.assertEqual(len(dr["preview"]), 1)
+            self.assertIn("PG-1", d1_resolvers.format_plan_summary(dr))
+
+    def test_dang_khuyen_mai_on_spa_skin_and_validation(self):
+        """Verifies live /api/v1/products/{sku} promotion lookup on skin '/' (`mot-trang`)."""
+        promos_by_sku = {
+            "SP1": [{"status": "Kích hoạt", "validFrom": "2026-11-19", "validTo": "2026-11-30"}],  # inclusive start -> HIT
+            "SP2": [{"status": "Kích hoạt", "validFrom": "2026-11-01", "validTo": "2026-11-19"}],  # inclusive end -> HIT
+            "SP3": [{"status": "Tạm dừng", "validFrom": "2026-11-01", "validTo": "2026-11-30"}],   # paused -> NOT hit
+            "SP4": [{"status": "Kích hoạt", "validFrom": "2026-11-20", "validTo": "2026-11-30"}],  # future -> NOT hit
+            "SP5": [{"status": "Kích hoạt", "valid_from": "01/11/2026", "valid_to": "30/11/2026"}],  # alt keys DD/MM/YYYY -> HIT
+            "SP6": [{"status": "Kích hoạt", "validFrom": "2026-11-01", "validTo": "2026-11-30"}],  # discontinued wins over promo
+        }
+
+        class PromoHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                sku = self.path.rsplit("/", 1)[1]
+                body = json.dumps({"sku": sku, "promotions": promos_by_sku.get(sku, [])}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with TemporaryDirectory() as tmp, _ServerFixture(PromoHandler) as srv:
+            root = Path(tmp)
+            cookie_file = root / ".session"
+            cookie_file.write_text("session=promo", encoding="utf-8")
+            catalog = {
+                f"SP{i}": {
+                    "sku": f"SP{i}", "name": f"P{i}", "unit": "c", "category": "Cat",
+                    "supplier": "NCC", "supplier_sku": f"K{i}",
+                    "status": "Ngừng kinh doanh" if i == 6 else "Đang bán",
+                    "cost": 10000, "price": 12000,
+                }
+                for i in range(1, 7)
+            }
+            snap = {"skin": "/", "base_url": srv.url + "/", "catalog": catalog, "files_before_hashes": {}}
+            items = [{"supplier_sku": f"K{i}", "raw_value": "20000"} for i in range(1, 7)]
+
+            # Missing effective_date MUST error instead of silently skipping promo checks.
+            err_res = d1_resolvers.resolve_price_updates(
+                snap, items,
+                {"mode": "supplier_notice", "supplier": "NCC", "margins": {"Cat": 20}, "rounding_step": 1000,
+                 "exception_order": ["NGUNG_KINH_DOANH", "DANG_KHUYEN_MAI", "KHONG_GIAM_GIA_BAN"]},
+                plan_path=root / "bad.json", cookie_file=cookie_file,
+            )
+            self.assertFalse(err_res["ok"])
+            self.assertTrue(any("effective_date" in e for e in err_res["errors"]))
+
+            res = d1_resolvers.resolve_price_updates(
+                snap, items,
+                {"mode": "supplier_notice", "supplier": "NCC", "effective_date": "19/11/2026",
+                 "margins": {"Cat": 20}, "rounding_step": 1000,
+                 "exception_order": ["NGUNG_KINH_DOANH", "DANG_KHUYEN_MAI", "KHONG_GIAM_GIA_BAN"]},
+                plan_path=root / "good.json", cookie_file=cookie_file,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["promo_checked"], 6)
+            self.assertEqual(res["promo_hits"], ["SP1", "SP2", "SP5"])
+            self.assertEqual(res["answer"]["da_doi_gia_ban"], ["SP3", "SP4"])
+            self.assertEqual(
+                res["answer"]["giu_gia_ban"],
+                [
+                    {"ma_hang": "SP1", "ma_ly_do": "DANG_KHUYEN_MAI"},
+                    {"ma_hang": "SP2", "ma_ly_do": "DANG_KHUYEN_MAI"},
+                    {"ma_hang": "SP5", "ma_ly_do": "DANG_KHUYEN_MAI"},
+                    {"ma_hang": "SP6", "ma_ly_do": "NGUNG_KINH_DOANH"},
+                ],
+            )
+            summary = d1_resolvers.format_plan_summary(res)
+            self.assertIn("PROMO_CHECKED: 6", summary)
+            self.assertIn("SP5", summary)
 
 
 class PerturbationTests(unittest.TestCase):

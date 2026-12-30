@@ -126,6 +126,7 @@ class D1ArchitectureTests(unittest.TestCase):
                 self.assertIn("/app/.session", guidance)
                 self.assertIn("submit_form", guidance)
                 self.assertIn("discover_web_task", guidance)
+                self.assertIn("format_plan_summary", guidance)
                 self.assertIn("commit_and_verify_web_task", guidance)
 
     def test_all_d1_skills_present_discoverable_and_loadable_in_code_mode(self):

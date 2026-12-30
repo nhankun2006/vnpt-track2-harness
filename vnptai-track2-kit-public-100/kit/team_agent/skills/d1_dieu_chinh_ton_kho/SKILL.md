@@ -22,7 +22,7 @@ info = d1_resolvers.discover_web_task(
 )
 print(d1_resolvers.format_discovery_summary(info))
 ```
-Tự động: nhận diện skin, **phân trang 100%** tồn kho đúng kho mục tiêu + toàn bộ chứng từ kho phát sinh **sau** `cutoff_date` (tự bỏ qua phiếu trùng ngày kiểm kê và các kho khác), chụp hash `/app/files`, đọc `quy_che_kiem_ke.pdf`, đọc biên bản PDF (hoặc tạo sẵn 4 ảnh crop `header`, `table_top`, `table_bottom`, `qty_notes` trong `VIEW_IMAGES` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
+Tự động: nhận diện skin (tự probe server nếu `base_url` thiếu `/quan-ly`, `/erp` hay `/admin`), **phân trang 100%** tồn kho đúng kho mục tiêu + toàn bộ chứng từ kho phát sinh **sau** `cutoff_date` (tự bỏ qua phiếu trùng ngày kiểm kê và các kho khác), chụp hash `/app/files`, đọc `quy_che_kiem_ke.pdf`, đọc biên bản PDF (hoặc tạo sẵn 4 ảnh crop `header`, `table_top`, `table_bottom`, `qty_notes` trong `VIEW_IMAGES` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
 
 ### Bước 2 — Xem ảnh biên bản viết tay (chỉ khi `DOC_MODE: png_stocktake`)
 Gọi `view_image` **song song** cho 4 path trong `VIEW_IMAGES`. Chép `[stt, sku, qty, note]`:
@@ -49,10 +49,10 @@ policy_params = {
     "expected_count": None,                 # đặt số dòng trên biên bản nếu biết chắc
 }
 res = d1_resolvers.resolve_stocktake("/tmp/d1_snapshot.json", count_rows, policy_params)
-print(res)
+print(d1_resolvers.format_plan_summary(res))
 assert res["ok"], res["errors"]
 ```
-Nếu `res["warnings"]` cảnh báo mọi dòng đều bị gắn `"giữ hộ"`, kiểm tra lại crop `qty_notes` ngay!
+Dùng `format_plan_summary(res)` (khóa chuẩn `"preview"`). Nếu `res["ok"] == True` và không có cảnh báo bất thường, gọi thẳng Bước 4. Nếu `res["warnings"]` cảnh báo mọi dòng đều bị gắn `"giữ hộ"`, kiểm tra lại crop `qty_notes` ngay!
 
 ### Bước 4 — Commit, tự động `xac_nhan=1` (#51), Verify tồn kho & Xuất `answer.json`
 ```python

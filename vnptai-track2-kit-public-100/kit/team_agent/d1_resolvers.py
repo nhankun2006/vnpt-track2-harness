@@ -69,17 +69,19 @@ def _load_obj(obj_or_path: dict | str | Path) -> dict:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def _compact_policy_text(raw_text: str, *, max_chars: int = 2100) -> str:
-    """Keep policy PDF text verbatim when <= max_chars; otherwise trim boilerplate cleanly.
+def _compact_policy_text(raw_text: str, *, max_chars: int = 2550) -> str:
+    """Keep policy PDF text verbatim when it fits; otherwise trim boilerplate cleanly.
 
     Preserves every numbered clause, uppercase reason code, table row, percentage,
     formula, and numeric limit verbatim so Step 1 stdout stays well under the
-    3000-character Code Mode preview truncation limit.
+    3000-character Code Mode preview truncation limit. If the full reflowed policy
+    exceeds ``max_chars`` by less than the truncation notice (~120 chars), emits it
+    intact rather than cutting off the final few characters.
     """
     lines = [" ".join(line.split()) for line in str(raw_text or "").splitlines()]
     lines = [line for line in lines if line]
     verbatim = "\n".join(lines)
-    if len(verbatim) <= max_chars:
+    if len(verbatim) <= max_chars + 120:
         return verbatim
 
     # Reflow wrapped prose lines inside clauses while keeping headings, codes, and table rows.
@@ -96,7 +98,7 @@ def _compact_policy_text(raw_text: str, *, max_chars: int = 2100) -> str:
         else:
             merged[-1] = f"{merged[-1]} {line}"
     reflowed = "\n".join(merged)
-    if len(reflowed) <= max_chars:
+    if len(reflowed) <= max_chars + 120:
         return reflowed
 
     # Drop decorative header/footer subtitle lines (non-clause intro before item 1.).
@@ -104,13 +106,13 @@ def _compact_policy_text(raw_text: str, *, max_chars: int = 2100) -> str:
     if first_clause > 1:
         trimmed = [merged[0], *merged[first_clause:]]
         candidate = "\n".join(trimmed)
-        if len(candidate) <= max_chars:
+        if len(candidate) <= max_chars + 120:
             return candidate
         merged = trimmed
 
-    # Still too long: drop optional non-numeric prose tails only if needed, keeping a
-    # clear pointer to policy_p*.txt rather than silently losing any clause.
-    budget = max_chars - 90
+    # Still too long: preserve as many full clauses as fit and point read_pdf_chunk at the
+    # approximate offset in the raw PDF text.
+    budget = max_chars - 95
     if budget < 200:
         return reflowed[:max_chars]
     out_lines: list[str] = []
@@ -121,8 +123,104 @@ def _compact_policy_text(raw_text: str, *, max_chars: int = 2100) -> str:
             used += len(ln) + 1
         else:
             break
-    out_lines.append("[... Xem tiep bang d1_tools.read_pdf_chunk(policy_path, start=...) ...]")
+    approx_start = max(0, min(len(raw_text), used))
+    out_lines.append(f"[... Xem tiep bang d1_tools.read_pdf_chunk(policy_path, start={approx_start}) ...]")
     return "\n".join(out_lines)
+
+
+def _resolve_live_skin(client: d1_tools.ErpClient, candidate_skin: str, family: str) -> str:
+    """Probe the live server to detect the active skin when ``base_url`` omits or mis-specifies it."""
+    import requests
+
+    api_probe_by_family = {
+        "d1.cap-nhat-gia-hang-loat": ("/api/v1/products?offset=0",),
+        "d1.dieu-chinh-ton-kho": ("/api/v1/inventory?offset=0",),
+        "d1.nhap-kho-theo-giao-hang": ("/api/v1/purchase-orders?offset=0", "/api/v1/dashboard"),
+    }
+    html_probe_by_skin = {
+        "/quan-ly": ("/quan-ly", "/quan-ly/hang-hoa", "/quan-ly/ton-kho"),
+        "/erp": ("/erp", "/erp?m=hang-hoa", "/erp?m=ton-kho"),
+        "/admin": ("/admin", "/admin/kho"),
+    }
+
+    def _probe(path: str) -> tuple[int, str, str, str]:
+        try:
+            res = client._session.get(
+                client.origin + path,
+                allow_redirects=False,
+                timeout=min(float(client.timeout), 6.0),
+            )
+        except requests.RequestException:
+            return 0, "", "", ""
+        loc = res.headers.get("Location", "")
+        if res.status_code in (301, 302, 303, 307, 308) and client._is_auth_redirect(loc):
+            raise RuntimeError(f"Session expired: redirected to {loc}")
+        ctype = (res.headers.get("Content-Type") or "").lower()
+        body = res.content.decode(res.encoding or "utf-8", errors="replace") if res.content else ""
+        if res.status_code == 200 and "html" in ctype and any(m in body.casefold() for m in d1_tools._LOGIN_ERROR_WORDS):
+            raise RuntimeError(f"Session expired while probing {path}")
+        return res.status_code, loc, ctype, body
+
+    def _is_valid_html(status: int, ctype: str, body: str) -> bool:
+        if status != 200:
+            return False
+        if "json" in ctype:
+            return False
+        low = body.casefold()
+        if "không tìm thấy" in low and "<table" not in low and "/quan-ly/" not in low and "/erp?" not in low:
+            return False
+        return True
+
+    def _is_valid_json_api(status: int, ctype: str, body: str) -> bool:
+        if status != 200:
+            return False
+        if "json" not in ctype and not body.lstrip().startswith("{"):
+            return False
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return False
+        return isinstance(data, dict)
+
+    # 1. Explicit HTML skin provided: verify any of its known entry paths before falling back.
+    if candidate_skin in html_probe_by_skin:
+        for probe_path in html_probe_by_skin[candidate_skin]:
+            status, _, ctype, body = _probe(probe_path)
+            if _is_valid_html(status, ctype, body) or status in (301, 302, 303, 307, 308):
+                return candidate_skin
+
+    # 2. Candidate is "/" (possibly omitted suffix like http://shop.local:8080) or explicit skin returned 404.
+    status_root, loc_root, ctype_root, body_root = _probe("/")
+    if status_root in (301, 302, 303, 307, 308) and loc_root:
+        loc_path = urlsplit(loc_root).path.rstrip("/")
+        for s in ("/quan-ly", "/erp", "/admin"):
+            if loc_path == s or loc_path.startswith(s + "/"):
+                return s
+    if _is_valid_html(status_root, ctype_root, body_root):
+        if "/quan-ly/" in body_root or "href='/quan-ly'" in body_root or 'href="/quan-ly"' in body_root:
+            return "/quan-ly"
+        if "/erp?" in body_root or "/erp/" in body_root:
+            return "/erp"
+        if "/admin/" in body_root or "href='/admin'" in body_root or 'href="/admin"' in body_root:
+            return "/admin"
+        if any(marker in body_root for marker in ("app.js", "mot-trang", "Đang tải ứng dụng")):
+            return "/"
+
+    # 3. Probe family JSON API for "/" (`mot-trang`).
+    for api_path in api_probe_by_family.get(family, ()):
+        st, _, ct, body = _probe(api_path)
+        if _is_valid_json_api(st, ct, body):
+            return "/"
+
+    # 4. Probe HTML skins in priority order.
+    for skin_opt in ("/quan-ly", "/erp", "/admin"):
+        for probe_path in html_probe_by_skin[skin_opt]:
+            st, _, ct, body = _probe(probe_path)
+            if _is_valid_html(st, ct, body):
+                return skin_opt
+
+    # Fallback keeps minimal unit-test mock servers working unchanged.
+    return candidate_skin
 
 
 def _strip_supplier_prefix(text: str) -> str:
@@ -641,7 +739,7 @@ def discover_web_task(
         (work / "policy.txt").write_text(policy_raw, encoding="utf-8")
         for idx, page_txt in enumerate(policy_pages, start=1):
             (work / f"policy_p{idx}.txt").write_text(page_txt, encoding="utf-8")
-    policy_digest = _compact_policy_text(policy_raw, max_chars=2000)
+    policy_digest = _compact_policy_text(policy_raw, max_chars=2550)
 
     snapshot: dict = {
         "family": family,
@@ -674,6 +772,14 @@ def discover_web_task(
     }
 
     with d1_tools.erp_client(origin + (skin if skin != "/" else "/"), cookie_file) as client:
+        skin = _resolve_live_skin(client, skin, family)
+        client.entry = skin
+        resolved_base_url = origin + (skin if skin != "/" else "/")
+        snapshot["skin"] = skin
+        snapshot["base_url"] = resolved_base_url
+        summary["skin"] = skin
+        summary["base_url"] = resolved_base_url
+
         if family == "d1.cap-nhat-gia-hang-loat":
             catalog, page_count = _fetch_catalog(client, skin)
             snapshot["catalog"] = catalog
@@ -794,7 +900,7 @@ def discover_web_task(
     return summary
 
 
-def format_discovery_summary(info: dict, *, max_chars: int = 2650) -> str:
+def format_discovery_summary(info: dict, *, max_chars: int = 2880) -> str:
     """Render discovery metadata + policy digest guaranteed under Code Mode stdout limit."""
     header_lines = [
         f"FAMILY: {info.get('family')} | SKIN: {info.get('skin')} | ORIGIN: {info.get('origin')}",
@@ -810,11 +916,66 @@ def format_discovery_summary(info: dict, *, max_chars: int = 2650) -> str:
         header_lines.append(f"PARSED_DOCS: {docs_json}")
 
     prefix = "\n".join(header_lines) + "\nPOLICY:\n"
-    remaining = max(200, max_chars - len(prefix))
     digest = str(info.get("policy_digest") or "")
+    # Never append a truncation marker if the entire digest fits under 2960 (< 3000 Code Mode cap).
+    if len(prefix) + len(digest) <= 2960:
+        return prefix + digest
+    remaining = max(200, max_chars - len(prefix))
     if len(digest) > remaining:
-        digest = digest[: remaining - 45].rstrip() + "\n[... read_pdf_chunk for remainder ...]"
+        marker = f"\n[... read_pdf_chunk(start={remaining - 60}) ...]"
+        cut = max(100, remaining - len(marker))
+        digest = digest[:cut].rstrip() + marker
     return prefix + digest
+
+
+def format_plan_summary(res: dict, *, max_chars: int = 1500) -> str:
+    """Format a compact (<1500 chars) dry-run summary for any ``resolve_*`` output."""
+    ok = bool(res.get("ok"))
+    plan_path = res.get("plan_path")
+    head_parts = [f"OK: {ok}", f"PLAN_PATH: {plan_path}"]
+    if "matched_count" in res:
+        head_parts.append(f"MATCHED: {res['matched_count']}")
+    if "adjustment_count" in res:
+        head_parts.append(f"ADJUSTMENTS: {res['adjustment_count']}")
+    if "operations_count" in res:
+        head_parts.append(f"OPERATIONS: {res['operations_count']}")
+    if "unmatched" in res:
+        head_parts.append(f"UNMATCHED: {res['unmatched']}")
+    lines = [" | ".join(head_parts)]
+
+    if res.get("promo_checked"):
+        lines.append(f"PROMO_CHECKED: {res['promo_checked']} | PROMO_HITS: {res.get('promo_hits', [])}")
+
+    preview = res.get("preview") if res.get("preview") is not None else res.get("targets_preview") or []
+    lines.append(f"PREVIEW ({len(preview)} items):")
+    for item in preview[:15]:
+        lines.append("  " + json.dumps(item, ensure_ascii=False))
+    if len(preview) > 15:
+        lines.append(f"  ... (+{len(preview) - 15} more)")
+
+    if "answer" in res:
+        lines.append("ANSWER: " + json.dumps(res["answer"], ensure_ascii=False))
+    if res.get("warnings"):
+        lines.append("WARNINGS: " + json.dumps(res["warnings"], ensure_ascii=False))
+    if res.get("errors"):
+        lines.append("ERRORS: " + json.dumps(res["errors"], ensure_ascii=False))
+    if ok and plan_path:
+        lines.append(
+            f"NEXT: call d1_resolvers.commit_and_verify_web_task({plan_path!r}, "
+            "cookie_file='/app/.session', answer_path='/app/output/answer.json')"
+        )
+
+    text = "\n".join(lines)
+    if len(text) <= max_chars:
+        return text
+    tail = (
+        f"\nNEXT: call d1_resolvers.commit_and_verify_web_task({plan_path!r}, "
+        "cookie_file='/app/.session', answer_path='/app/output/answer.json')"
+        if ok and plan_path
+        else ""
+    )
+    keep = max(100, max_chars - len(tail) - 20)
+    return text[:keep].rstrip() + "\n... [truncated]" + tail
 
 
 # ---------------------------------------------------------------------------
@@ -877,11 +1038,18 @@ def _check_active_promo(
     effective: date,
     active_status: str,
 ) -> bool:
+    target_status = d1_tools._norm_key(active_status)
     for p in promo_list:
-        if str(p.get("status") or "").strip().casefold() != active_status.strip().casefold():
+        if not isinstance(p, dict):
             continue
-        vf = _parse_date(p["validFrom"])
-        vt = _parse_date(p["validTo"])
+        if d1_tools._norm_key(p.get("status") or "") != target_status:
+            continue
+        vf_raw = p.get("validFrom") or p.get("valid_from") or p.get("startDate") or p.get("tu_ngay")
+        vt_raw = p.get("validTo") or p.get("valid_to") or p.get("endDate") or p.get("den_ngay")
+        if not vf_raw or not vt_raw:
+            continue
+        vf = _parse_date(vf_raw)
+        vt = _parse_date(vt_raw)
         if vf <= effective <= vt:
             return True
     return False
@@ -903,7 +1071,7 @@ def resolve_price_updates(
 
     mode = str(policy_params.get("mode") or "supplier_notice")
     supplier = str(policy_params.get("supplier") or "").strip()
-    eff_raw = policy_params.get("effective_date")
+    eff_raw = policy_params.get("effective_date") or (snap.get("notice_pdf") or {}).get("effective_date")
     effective = _parse_date(eff_raw) if eff_raw else None
     margins_raw = policy_params.get("margins") or {}
     margins = {d1_tools._norm_key(k): Decimal(str(v).replace(",", ".")) for k, v in margins_raw.items()}
@@ -917,7 +1085,10 @@ def resolve_price_updates(
     targets: dict[str, dict] = {}
     da_doi: list[str] = []
     giu: list[dict] = []
+    reasons_by_sku: dict[str, str] = {}
     promo_cache: dict[str, list[dict]] = dict(snap.get("promotions") or {})
+    promo_checked = 0
+    promo_hits: list[str] = []
 
     # Pre-match items so we only fetch /api/v1/products/{sku} for matched SKUs when needed.
     matched_pairs: list[tuple[dict, dict]] = []
@@ -943,8 +1114,11 @@ def resolve_price_updates(
             continue
         matched_pairs.append((item, prod))
 
-    need_promo = ("DANG_KHUYEN_MAI" in exception_order) and skin == "/" and effective is not None
-    if need_promo:
+    has_promo_rule = "DANG_KHUYEN_MAI" in exception_order
+    if has_promo_rule and skin == "/" and effective is None:
+        errors.append("policy_params.effective_date is required when DANG_KHUYEN_MAI is in exception_order")
+    need_promo = has_promo_rule and effective is not None and (skin == "/" or bool(promo_cache))
+    if need_promo and skin == "/":
         missing_promos = [p["sku"] for _, p in matched_pairs if p["sku"] not in promo_cache]
         if missing_promos:
             with d1_tools.erp_client(base_url, cookie_file) as client:
@@ -953,6 +1127,9 @@ def resolve_price_updates(
                     if detail.get("sku") != sku:
                         raise RuntimeError(f"Product detail mismatch for {sku}")
                     promo_cache[sku] = list(detail.get("promotions") or [])
+        promo_checked = len(matched_pairs)
+    elif need_promo:
+        promo_checked = sum(1 for _, p in matched_pairs if p["sku"] in promo_cache)
 
     for item, prod in matched_pairs:
         sku = prod["sku"]
@@ -998,11 +1175,13 @@ def resolve_price_updates(
                 break
             if ex == "DANG_KHUYEN_MAI" and need_promo and _check_active_promo(promo_cache.get(sku, []), effective, active_promo_status):
                 reason = ex
+                promo_hits.append(sku)
                 break
             if ex == "KHONG_GIAM_GIA_BAN" and calc_price <= prod["price"]:
                 reason = ex
                 break
 
+        reasons_by_sku[sku] = reason or "DOI_GIA"
         if reason == "NGUNG_KINH_DOANH":
             targets[sku] = dict(prod)
             giu.append({"ma_hang": sku, "ma_ly_do": reason})
@@ -1035,6 +1214,7 @@ def resolve_price_updates(
             "sku": sku,
             "old": [catalog[sku]["cost"], catalog[sku]["price"]],
             "new": [t["cost"], t["price"]],
+            "reason": reasons_by_sku.get(sku, "DOI_GIA"),
         }
         for sku, t in list(targets.items())[:25]
     ]
@@ -1043,7 +1223,10 @@ def resolve_price_updates(
         "plan_path": str(plan_path) if ok else None,
         "matched_count": len(matched_pairs),
         "unmatched": unmatched,
+        "preview": preview,
         "targets_preview": preview,
+        "promo_checked": promo_checked,
+        "promo_hits": promo_hits,
         "answer": answer,
         "errors": errors,
     }
@@ -1151,11 +1334,22 @@ def resolve_stocktake(
     if ok:
         d1_tools.write_json_checked(plan_path, plan)
 
+    preview = [
+        {
+            "sku": adj["ma_hang"],
+            "book": int(stock[adj["ma_hang"]]["quantity"]) - int(movements.get(adj["ma_hang"], 0)) - int(prior.get(adj["ma_hang"], 0)),
+            "counted": int(counted_by_sku[adj["ma_hang"]]),
+            "delta": adj["so_luong"],
+            "phan_loai": adj["phan_loai"],
+        }
+        for adj in adjustments[:25]
+    ]
     return {
         "ok": ok,
         "plan_path": str(plan_path) if ok else None,
         "dropped_headers": cleaned["dropped_headers"],
         "warnings": cleaned["warnings"],
+        "preview": preview,
         "answer": answer,
         "adjustment_count": len(adjustments),
         "errors": errors,
@@ -1291,11 +1485,22 @@ def resolve_delivery_notes(
     if ok:
         d1_tools.write_json_checked(plan_path, plan)
 
+    preview = [
+        {
+            "ref": op["ref"],
+            "order": op["code"],
+            "warehouse": op["warehouse"],
+            "quantities": op["quantities"],
+            "close": op["close"],
+        }
+        for op in operations[:25]
+    ]
     return {
         "ok": ok,
         "plan_path": str(plan_path) if ok else None,
         "operations_count": len(operations),
         "warnings": normalized["warnings"],
+        "preview": preview,
         "answer": answer,
         "errors": errors,
     }

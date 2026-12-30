@@ -152,6 +152,7 @@ _D1_EXAMPLES = {
 _D1_RESOLVER_EXAMPLES = {
     "discover_web_task": "import d1_resolvers\nprint(callable(d1_resolvers.discover_web_task))",
     "format_discovery_summary": "import d1_resolvers\nprint(d1_resolvers.format_discovery_summary({'family':'d1.dieu-chinh-ton-kho','skin':'/erp','policy_digest':'ok'}))",
+    "format_plan_summary": "import d1_resolvers\nprint(d1_resolvers.format_plan_summary({'ok':True,'plan_path':'/tmp/d1_plan.json','matched_count':1,'preview':[{'sku':'SP1'}],'answer':{}}))",
     "fetch_purchase_orders": "import d1_resolvers\nprint(callable(d1_resolvers.fetch_purchase_orders))",
     "resolve_price_updates": "import d1_resolvers\nprint(callable(d1_resolvers.resolve_price_updates))",
     "resolve_stocktake": "import d1_resolvers\nprint(callable(d1_resolvers.resolve_stocktake))",
@@ -812,7 +813,7 @@ def _d1_system_guidance(family: str) -> str:
         f"   `import d1_tools, d1_resolvers; info = d1_resolvers.discover_web_task({family!r}, base_url, cookie_file='/app/.session'{extra_args}); print(d1_resolvers.format_discovery_summary(info))`\n"
         "   This auto-detects skin (`/`, `/erp`, `/admin`, `/quan-ly`), paginates 100% of records, hashes `/app/files`, reads the policy PDF cleanly without truncation, saves `/tmp/d1_snapshot.json`, and pre-generates PNG crops if needed.\n"
         "2. VIEW IMAGES (only if `VIEW_IMAGES` is non-empty): call `view_image` in PARALLEL (max 4 per turn) on the listed paths.\n"
-        f"3. DRY-RUN: read every rule/rate/rounding/code from POLICY and pass them in `policy_params` to `d1_resolvers.{resolver_fn}` -> inspect compact dry-run preview & verify `ok == True`.\n"
+        f"3. DRY-RUN: read every rule/rate/rounding/code from POLICY and pass them in `policy_params` to `d1_resolvers.{resolver_fn}`, then ALWAYS print `d1_resolvers.format_plan_summary(res)`. If `ok == True`, proceed DIRECTLY to Step 4 — do NOT manually inspect `/tmp/d1_snapshot.json` or write custom `requests` code!\n"
         "4. COMMIT & VERIFY (1 step total): call `d1_resolvers.commit_and_verify_web_task('/tmp/d1_plan.json', cookie_file='/app/.session', instruction=...)`. "
         "It uses `ErpClient.submit_form(..., auto_confirm=True)` (handles `/quan-ly` 2-step `xac_nhan=1`), re-reads server state to verify, writes `/app/output/answer.json`, runs `validate_d1_output` and `verify_files_untouched`. Never print `/app/.session`."
     )

@@ -19,7 +19,7 @@ info = d1_resolvers.discover_web_task(
 )
 print(d1_resolvers.format_discovery_summary(info))
 ```
-Tự động: nhận diện skin, **phân trang 100%** danh mục sản phẩm (tránh lỗi chỉ đọc 50 dòng trang 1), chụp hash `/app/files`, đọc `quy_che_dinh_gia_ban.pdf`, đọc thông báo giá PDF (hoặc tạo crop `top`/`bottom` trong `VIEW_IMAGES` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
+Tự động: nhận diện skin (tự probe server nếu `base_url` thiếu `/quan-ly`, `/erp` hay `/admin`), **phân trang 100%** danh mục sản phẩm (tránh lỗi chỉ đọc 50 dòng trang 1), chụp hash `/app/files`, đọc `quy_che_dinh_gia_ban.pdf`, đọc thông báo giá PDF (hoặc tạo crop `top`/`bottom` trong `VIEW_IMAGES` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
 
 ### Bước 2 — Xem ảnh thông báo giá (chỉ khi `DOC_MODE: png_notice`)
 Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES`. Chép đủ `[stt, supplier_sku, raw_value]` (giữ số 0 đầu mã; `raw_value` là số tiền đồng hoặc `"Tăng N%"`/`"Giảm N%"`).
@@ -48,10 +48,10 @@ price_items = [
     # approved_table:  {"sku": "SP...", "cost": 46000, "price": 56000}
 ]
 res = d1_resolvers.resolve_price_updates("/tmp/d1_snapshot.json", price_items, policy_params)
-print(res)
+print(d1_resolvers.format_plan_summary(res))
 assert res["ok"], res["errors"]
 ```
-Nếu `unmatched` không rỗng, kiểm tra lại tên NCC, mã hàng NCC, hoặc đọc thêm PDF bằng `d1_tools.read_pdf_chunk(policy_path, start=...)`.
+Dùng `format_plan_summary(res)` (hoặc khóa `"preview"`, cũng có alias `"targets_preview"`). Nếu `res["ok"] == True`, gọi thẳng Bước 4 ngay — không đọc lại `/tmp/d1_snapshot.json` hay viết `requests` tay. Nếu `unmatched` không rỗng, kiểm tra lại tên NCC, mã hàng NCC, hoặc đọc thêm PDF bằng `d1_tools.read_pdf_chunk(policy_path, start=...)`.
 
 ### Bước 4 — Commit, tự động `xac_nhan=1` (#51), Verify toàn danh mục & Xuất `answer.json`
 ```python
