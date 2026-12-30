@@ -1471,6 +1471,44 @@ def _annotate_screen(
     return str(out_path), links_map
 
 
+def _match_list_rows(path, reference):
+    """Look for the original list's row labels, even after sorting or scrolling.
+
+    A match locates a candidate for opening only. The detail view must independently
+    confirm the voucher, department and pending status before any write.
+    """
+    source = reference["path"]
+    height, width = visual.pixels(source).shape
+    matches = {}
+    points = reference["points"]
+    # Ignore the browser chrome and look only in the original table column.
+    top = 86 if _has_browser_chrome(source) else 0
+    def locate(point):
+        x, y = point
+        if y < top or x >= width or y >= height:
+            return None
+        box = [max(0, x - 54), max(top, y - 12), min(width, x + 55), min(height, y + 13)]
+        try:
+            hit = visual.find(path, source, box, roi=(box[0]-36, top, box[2]+36, height), expand=False)
+        except ValueError:  # empty or unreadable anchor
+            return None
+        return [hit[0] + x - box[0], hit[1] + y - box[1]] if hit else None
+
+    for code, point in points.items():
+        if hit := locate(point):
+            matches[code] = hit
+    # A processed row can disappear, or the list can be filtered to pending only.
+    # Check other distinct table links, not just the permanent navigation menu.
+    peers = 0
+    if not matches:
+        for point in reference.get("peers", []):
+            if locate(point):
+                peers += 1
+                if peers >= 2:
+                    break
+    return {"on_list": bool(matches or peers >= 2), "row_points": matches}
+
+
 def prepare_gui_screen(
     actions=None,
     *,
@@ -1480,6 +1518,7 @@ def prepare_gui_screen(
     with_grid=True,
     dedupe_rows=False,
     check_scroll=False,
+    list_reference=None,
     zoom_doc=False,
     compare_to=None,
     wait_after=0.3,
@@ -1573,6 +1612,7 @@ def prepare_gui_screen(
         "bottom_links": bottom_links,
         "doc_zoom": doc_zoom,
         "doc_red_ink": doc_red_ink,
+        **(_match_list_rows(raw_path, list_reference) if list_reference else {}),
     }
 
 
@@ -1603,6 +1643,7 @@ def open_policy_pdf_pages(
 def finalize_gui_report(
     done_map,
     *,
+    expected_codes,
     answer_path="/app/output/answer.json",
     instruction="",
     work_dir="/tmp/d1_gui_v",
@@ -1617,8 +1658,8 @@ def finalize_gui_report(
             rejected[code] = str(entry["reason"])
         else:
             raise ValueError(f"Invalid decision for {code}: {entry['decision']!r}")
-    empty = not done_map
-    report = tools.voucher_report(approved, rejected, target_codes=done_map.keys(), audited_empty=empty)
+    empty = not expected_codes
+    report = tools.voucher_report(approved, rejected, target_codes=expected_codes, audited_empty=empty)
     tools.write_json_checked(answer_path, report)
     check = tools.validate_d1_output(
         FAMILY,

@@ -215,6 +215,10 @@ async def run_vision_workflow(
             return _parse_json_object("".join(chunks))
         return _parse_json_object(body)
 
+    # Keep discoveries independent of later empty/partial screen reads.
+    expected: set[str] = set()
+    excluded: set[str] = set()
+
     async def observe(prompt: str, image_paths: list[str], required_keys: set[str]) -> dict:
         content = [{"type": "text", "text": _SYSTEM + "\n" + prompt}]
         for path in image_paths:
@@ -232,6 +236,14 @@ async def run_vision_workflow(
                 missing = required_keys - data.keys()
                 if missing:
                     raise ValueError(f"Missing keys: {sorted(missing)}")
+                if "vouchers" in required_keys:
+                    if not isinstance(data["vouchers"], list):
+                        raise ValueError("Expected a voucher list")
+                    for v in data["vouchers"]:
+                        if not isinstance(v, dict) or not d1_gui._CODE.fullmatch(str(v.get("code", "")).strip()):
+                            raise ValueError("Invalid voucher code")
+                        v["code"] = v["code"].strip().upper()
+                    expected.update(v["code"] for v in data["vouchers"])
                 return data
             except (TypeError, ValueError) as exc:
                 last_err = exc
@@ -309,9 +321,43 @@ async def run_vision_workflow(
     if _parse_amount(policy.get("limit")) in (None, 0):
         return False
 
+    async def return_to_list(code, detail_paths, reference, back_pt, nav_pt):
+        # A changed viewport can still be a receipt, a modal or another detail.
+        # Match the original row labels after each transition, not just a new hash.
+        async def navigate(actions, suffix):
+            return await call_helper(
+                f"d1_gui.prepare_gui_screen({actions!r}, label={f'{code}_back{suffix}'!r}, "
+                f"with_links=False, with_grid=False, list_reference={reference!r}, "
+                f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
+            )
+
+        def reached(result):
+            return result.get("on_list", result.get("viewport_changed") and not result.get("same_view"))
+
+        for point, suffix in ((back_pt, ""), (nav_pt, "_nav")):
+            if not point or (suffix and point == back_pt):
+                continue
+            result = await navigate([{"type": "click", "x": point[0], "y": point[1]}], suffix)
+            if reached(result):
+                return result
+            if result.get("viewport_changed") and not result.get("same_view"):
+                # A menu point from the previous page may now hit a different control.
+                break
+        last_hash = None
+        for step in range(1, 6):
+            result = await navigate([{"type": "key", "keys": ["alt", "Left"]}], f"_hist_{step}")
+            if reached(result):
+                return result
+            # A sparse receipt may be below the viewport change threshold.
+            if result["sha256"] == last_hash:
+                break
+            last_hash = result["sha256"]
+        return result
+
     # Phase 3: Iterate through all list pages, handling each target pending voucher.
     done: dict[str, dict] = {}
     attempted: set[str] = set()
+    detail_reads: dict[str, int] = {}
     seen_list_hashes: set[str] = set()
     nav_back_pt: list[int] | None = _resolve_point(list_info.get("back_to_list"), screen.get("links") or {})
     pending_list_info = list_info
@@ -360,16 +406,29 @@ async def run_vision_workflow(
         ]
         queue = [
             v for v in page_vouchers
-            if str(v["code"]).strip() not in done and str(v["code"]).strip() not in attempted
+            if str(v["code"]).strip() not in done and str(v["code"]).strip() not in excluded
         ]
 
         # Track whether we must re-read the list after a mutation reorders rows.
+        points = {v["code"]: pt for v in queue
+                  if (pt := _resolve_point(v.get("link"), list_screen.get("links") or {}))}
+        peers = [pt for pt in list_screen.get("links", {}).values()
+                 if pt not in points.values() and any(abs(pt[0] - x) <= 15 for x, _ in points.values())]
+        reference = {"path": list_screen["path"], "points": points, "peers": peers[:6]}
+        returned = {}
         processed_on_page = 0
         for idx_v, item in enumerate(queue):
             code = str(item["code"]).strip()
             if code in done or code in attempted:
                 continue
-            if processed_on_page > 0:
+            if detail_reads.get(code, 0) >= 4:
+                raise RuntimeError(f"Cannot verify pending voucher {code} after four detail reads")
+            relocated = returned.get("row_points", {}).get(code)
+            if relocated:
+                # Use the newly matched position, never the previous row number.
+                list_screen = returned
+                item = {"code": code, "link": relocated}
+            elif processed_on_page > 0:
                 list_screen = await call_helper(
                     f"d1_gui.prepare_gui_screen(label='list_p{page_index}_{idx_v}', with_links=True, with_grid=True, "
                     f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
@@ -396,6 +455,7 @@ async def run_vision_workflow(
             if click_pt is None:
                 raise RuntimeError(f"Could not resolve click point for voucher {code}")
 
+            detail_reads[code] = detail_reads.get(code, 0) + 1
             det = await call_helper(
                 f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {click_pt[0]}, 'y': {click_pt[1]}}}], "
                 f"label={f'{code}_det'!r}, with_links=True, with_controls=True, with_grid=True, "
@@ -448,6 +508,8 @@ async def run_vision_workflow(
             seen_dept = str(info.get("department") or "").strip()
             seen_status = _normalize_status(info.get("status"))
             if seen_code.casefold() != code.casefold() or d1_tools._norm_key(seen_dept) != d1_tools._norm_key(target_dept):
+                if seen_code.casefold() == code.casefold() and seen_dept and not det.get("same_view"):
+                    excluded.add(code)
                 # Never act on a wrong voucher or wrong department; only navigate back if we actually left the list.
                 if not det.get("same_view"):
                     await call_helper(
@@ -455,7 +517,9 @@ async def run_vision_workflow(
                         f"label='{code}_skip', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
                     )
                 continue
-            if seen_status in ("approved", "rejected"):
+            if seen_status != "pending":
+                if seen_status in ("approved", "rejected") and not det.get("same_view"):
+                    excluded.add(code)
                 if not det.get("same_view"):
                     await call_helper(
                         f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
@@ -660,30 +724,7 @@ async def run_vision_workflow(
             # Verified return to the list view (never get stuck on detail or confirmation page).
             detail_paths = _unique_paths(after.get("path"), det.get("path"), confirm_path)
             back_pt = _resolve_point(check_data.get("back_to_list_point"), after.get("links") or {})
-            left_detail = False
-            if back_pt:
-                b_res = await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {back_pt[0]}, 'y': {back_pt[1]}}}], "
-                    f"label={f'{code}_back'!r}, with_links=False, with_grid=False, "
-                    f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
-                )
-                left_detail = bool(b_res.get("viewport_changed")) and not bool(b_res.get("same_view"))
-            if not left_detail and nav_back_pt and nav_back_pt != back_pt:
-                b_res = await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {nav_back_pt[0]}, 'y': {nav_back_pt[1]}}}], "
-                    f"label={f'{code}_back_nav'!r}, with_links=False, with_grid=False, "
-                    f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
-                )
-                left_detail = bool(b_res.get("viewport_changed")) and not bool(b_res.get("same_view"))
-            if not left_detail:
-                for step_back in range(1, 4):
-                    b_res = await call_helper(
-                        f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
-                        f"label={f'{code}_back_hist_{step_back}'!r}, with_links=False, with_grid=False, "
-                        f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
-                    )
-                    if not b_res.get("viewport_changed") or not b_res.get("same_view"):
-                        break
+            returned = await return_to_list(code, detail_paths, reference, back_pt, nav_back_pt)
 
         seen_list_hashes.add(page_hash)
         # Check if we need to advance to a next page.
@@ -756,9 +797,14 @@ async def run_vision_workflow(
             continue
         break
 
+    # Only detail evidence can rule out a false positive in the original list.
+    targets = expected - excluded
+    if targets != set(done):
+        raise RuntimeError(f"Incomplete GUI roster: unresolved={sorted(targets - set(done))}, "
+                           f"unexpected={sorted(set(done) - targets)}")
     # Phase 4: Write and validate /app/output/answer.json.
     await call_helper(
-        f"d1_gui.finalize_gui_report({done!r}, answer_path={answer_path!r}, "
+        f"d1_gui.finalize_gui_report({done!r}, expected_codes={sorted(targets)!r}, answer_path={answer_path!r}, "
         f"instruction={instruction!r}, work_dir={work_dir!r})"
     )
     return True

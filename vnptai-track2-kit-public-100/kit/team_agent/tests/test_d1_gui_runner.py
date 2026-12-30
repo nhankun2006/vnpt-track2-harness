@@ -213,6 +213,12 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_vision_workflow_end_to_end_multipage_and_confirm_modal(self):
+        await self._run_desktop()
+
+    async def test_intermediate_history_view_reordered_and_missed_second_row(self):
+        await self._run_desktop(intermediate=True)
+
+    async def _run_desktop(self, intermediate=False):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             token = root / ".gui_token"
@@ -220,6 +226,23 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
             work = root / "gui_work"
             answer_path = root / "answer.json"
             desk = MockMultiPageDesktop(root)
+            if intermediate:
+                # After saving, back traverses a different page before returning to the
+                # list. No second list read identifies the remaining voucher.
+                dispatch = desk.dispatch
+
+                def through_history(action):
+                    if action.get("keys") == ["alt", "Left"] and desk.writes == ["PC-4501"]:
+                        if desk.view == "detail":
+                            desk.view = "intermediate"
+                            return
+                        if desk.view == "intermediate":
+                            desk.rows[:2] = reversed(desk.rows[:2])
+                            desk.view = "list"
+                            return
+                    dispatch(action)
+
+                desk.dispatch = through_history
 
             class Handler(BaseHTTPRequestHandler):
                 def log_message(self, *_):
@@ -284,6 +307,9 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                         "rules_summary": "Limit 10M; reject VUOT_HAN_MUC or THIEU_DAU",
                     })
                 if "Đây là trang danh sách" in prompt:
+                    if intermediate and desk.page == 0 and desk.writes:
+                        self.assertEqual(desk.view, "list")
+                        return json.dumps({"vouchers": [], "next_page": [640, 428], "has_more": True})
                     if desk.page == 0:
                         vouchers = [
                             {"code": r["code"], "link": [300, 168 + i * 70]}
@@ -1160,14 +1186,25 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 return json.dumps({"code": "PC-OTHER", "department": "Phòng Kỹ thuật", "status": "Chờ duyệt", "amount": 1_000_000})
             raise AssertionError(text[:120])
 
-        ok = await d1_gui_runner.run_vision_workflow(
-            "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
-            "/tmp",
-            fake_tool,
-            read_fn,
-        )
-        self.assertTrue(ok)
-        self.assertEqual(events, ["det_same_view", "finalized"])
+        # A click that never entered the detail must not count as an audited empty roster.
+        with self.assertRaisesRegex(RuntimeError, "unresolved=.*PC-4509"):
+            await d1_gui_runner.run_vision_workflow(
+                "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
+                "/tmp", fake_tool, read_fn,
+            )
+        self.assertNotIn("unexpected_alt_left", events)
+        self.assertNotIn("finalized", events)
+
+    def test_finalization_compares_against_independent_roster(self):
+        with TemporaryDirectory() as tmp:
+            answer = Path(tmp) / "answer.json"
+            with self.assertRaisesRegex(ValueError, "roster"):
+                d1_gui.finalize_gui_report(
+                    {"PC-101": {"decision": "approve", "amount": 103}},
+                    expected_codes=["PC-101", "PC-102"], answer_path=answer,
+                )
+            self.assertFalse(answer.exists())
+
 
 
 if __name__ == "__main__":
