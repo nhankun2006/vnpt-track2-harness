@@ -23,10 +23,10 @@ _PENDING_TOKENS = ("cho duyet", "pending", "cd")
 
 
 def _clean_reason(raw) -> str | None:
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or "|" in raw:
         return None
-    code = raw.strip().upper()
-    if "|" in code or not _REASON_CODE.fullmatch(code):
+    code = re.sub(r"[\s\-]+", "_", raw.strip().strip(".,:;()[]\"'").upper())
+    if not _REASON_CODE.fullmatch(code):
         return None
     return code
 
@@ -183,9 +183,37 @@ async def run_vision_workflow(
         conn_kw["token_file"] = token_file
 
     async def call_helper(expr: str) -> dict:
-        code = f"import json, d1_gui\nprint(json.dumps({expr}, ensure_ascii=False))"
+        code = f"import json, d1_gui\nprint(json.dumps({expr}, ensure_ascii=False, separators=(',', ':')))"
         result, _ = await tool("execute", {"code": code})
-        return _extract_exec_json(result)
+        if not result.startswith("exit_code: 0\n"):
+            raise RuntimeError(f"Container helper failed: {result[-400:]}")
+        body = result.split("stdout:\n", 1)[1] if "stdout:\n" in result else result
+        if "\nstderr:" in body:
+            body = body.split("\nstderr:", 1)[0]
+        match = re.search(r"\[Preview only\. Full stdout: ([^\]]+?)\.\s", body)
+        if match:
+            full_path = match.group(1).strip()
+            chunks = []
+            offset = 0
+            chunk_size = 2500
+            for _ in range(16):
+                read_code = (
+                    f"with open({full_path!r}, encoding='utf-8') as _f:\n"
+                    f"    _f.seek({offset})\n"
+                    f"    print(_f.read({chunk_size}), end='')\n"
+                )
+                part_res, _ = await tool("execute", {"code": read_code})
+                if not part_res.startswith("exit_code: 0\n"):
+                    raise RuntimeError(f"Failed reading full stdout {full_path}: {part_res[-300:]}")
+                part_body = part_res.split("stdout:\n", 1)[1] if "stdout:\n" in part_res else part_res
+                if "\nstderr:" in part_body:
+                    part_body = part_body.split("\nstderr:", 1)[0]
+                chunks.append(part_body)
+                if len(part_body) < chunk_size:
+                    break
+                offset += len(part_body.encode("utf-8"))
+            return _parse_json_object("".join(chunks))
+        return _parse_json_object(body)
 
     async def observe(prompt: str, image_paths: list[str], required_keys: set[str]) -> dict:
         content = [{"type": "text", "text": _SYSTEM + "\n" + prompt}]
@@ -297,12 +325,15 @@ async def run_vision_workflow(
             if pending_list_info.get("back_to_list"):
                 nav_back_hint = pending_list_info["back_to_list"]
         else:
-            # Refresh current list after closing PDF; reuse turn 1 list_info when view did not change.
-            list_screen = await call_helper(
+            # Refresh current list after closing PDF; reuse turn 1 list_info and links when view did not change.
+            refreshed_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen(label='list_p{page_index}_r', with_links=True, with_grid=True, "
                 f"compare_to={screen['path']!r}, work_dir={work_dir!r}, **{conn_kw!r})"
             )
-            if not list_screen.get("same_view") and list_screen["sha256"] != screen["sha256"]:
+            if refreshed_screen.get("same_view") or refreshed_screen["sha256"] == screen["sha256"]:
+                list_screen = screen
+            else:
+                list_screen = refreshed_screen
                 pending_list_info = await observe(
                     list_prompt(include_policy=False),
                     [list_screen["annotated"]],
@@ -355,7 +386,7 @@ async def run_vision_workflow(
             det = await call_helper(
                 f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {click_pt[0]}, 'y': {click_pt[1]}}}], "
                 f"label={f'{code}_det'!r}, with_links=True, with_controls=True, with_grid=True, "
-                f"check_scroll=True, zoom_doc=True, work_dir={work_dir!r}, **{conn_kw!r})"
+                f"check_scroll=True, zoom_doc=True, max_links=15, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             detail_images = [det["annotated"]]
             if det.get("bottom_annotated"):
@@ -363,12 +394,26 @@ async def run_vision_workflow(
             if det.get("doc_zoom"):
                 detail_images.append(det["doc_zoom"])
 
+            red_ink_hint = ""
+            doc_red_ink = det.get("doc_red_ink")
+            if isinstance(doc_red_ink, dict):
+                if doc_red_ink.get("stamp_like") is True:
+                    red_ink_hint = (
+                        "Gợi ý đo pixel chứng từ: phát hiện cụm mực đỏ bên trong ảnh chứng từ "
+                        "(hãy kiểm tra kỹ xem có phải con dấu đỏ giám đốc không). "
+                    )
+                elif doc_red_ink.get("stamp_like") is False:
+                    red_ink_hint = (
+                        "Gợi ý đo pixel chứng từ: gần như KHÔNG thấy pixel mực đỏ nào bên trong ảnh chứng từ. "
+                    )
+
             summary = str(policy.get("rules_summary") or "")
             valid_codes = list(policy.get("valid_codes") or [])
             info = await observe(
                 f"Đọc chi tiết phiếu chi {code} (ảnh 1 là phần trên, ảnh sau là phần dưới/phóng to chứng từ; "
                 "các nút và ô nhập đã được đánh nhãn cam K1, K2... và link xanh L1, L2...). "
                 f"Quy chế tóm tắt: {summary}. Các mã lỗi hợp lệ: {valid_codes}. "
+                f"{red_ink_hint}"
                 "Kiểm tra kỹ chữ ký trưởng bộ phận, chữ ký giám đốc và con dấu đỏ giám đốc trên ảnh chứng từ "
                 "(khung viền đỏ hoặc chữ ký không kèm dấu đỏ KHÔNG tính là có dấu). "
                 "ƯU TIÊN trả nhãn 'K...' (ví dụ 'K3') cho các nút/ô nhập có nhãn cam; chỉ dùng [x,y] nếu không có nhãn K. "
@@ -456,7 +501,7 @@ async def run_vision_workflow(
             attempted.add(code)
             after = await call_helper(
                 f"d1_gui.prepare_gui_screen({actions!r}, label={f'{code}_after'!r}, "
-                f"with_links=True, with_controls=True, with_grid=True, wait_after=0.35, "
+                f"with_links=True, with_controls=True, with_grid=True, max_links=15, wait_after=0.35, "
                 f"work_dir={work_dir!r}, **{conn_kw!r})"
             )
 
@@ -465,6 +510,7 @@ async def run_vision_workflow(
                     f"Kiểm tra màn hình sau khi bấm {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI ({reason})')} "
                     f"cho phiếu {code} (các nút/ô nhập có nhãn cam K1, K2...). Nếu đang ở hộp thoại/trang 'Xác nhận' "
                     "yêu cầu bấm xác nhận lần 2, đặt needs_confirm=true và trả nhãn 'K...' (hoặc [x,y]) của nút Xác nhận. "
+                    "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                     'Trả JSON: {"needs_confirm": true/false, "confirm_point": "K..." hoặc "L..." hoặc [x,y] hoặc null, '
                     '"confirm_action": "approve"/"reject"/null, "code": "PC-...", '
                     '"status": "Chờ duyệt/Đã duyệt/Từ chối", "reason": "MA_LY_DO_HOAC_NULL", '
@@ -485,10 +531,11 @@ async def run_vision_workflow(
                     screen_obj = await call_helper(
                         f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {c_pt[0]}, 'y': {c_pt[1]}}}], "
                         f"label={f'{code}_{stage_label}_conf'!r}, with_links=True, with_controls=True, with_grid=True, "
-                        f"wait_after=0.35, work_dir={work_dir!r}, **{conn_kw!r})"
+                        f"max_links=15, wait_after=0.35, work_dir={work_dir!r}, **{conn_kw!r})"
                     )
                     data = await observe(
                         f"Đọc lại kết quả đã lưu của phiếu {code}. "
+                        "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                         'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
                         '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
                         [screen_obj["annotated"]],
@@ -525,7 +572,7 @@ async def run_vision_workflow(
                     r_actions.append({"type": "click", "x": r_pt[0], "y": r_pt[1]})
                     after = await call_helper(
                         f"d1_gui.prepare_gui_screen({r_actions!r}, label={f'{code}_retry'!r}, "
-                        f"with_links=True, with_controls=True, with_grid=True, wait_after=0.35, "
+                        f"with_links=True, with_controls=True, with_grid=True, max_links=15, wait_after=0.35, "
                         f"work_dir={work_dir!r}, **{conn_kw!r})"
                     )
                     after, check_data = await _handle_confirm_and_read(after, "p2")
@@ -536,10 +583,11 @@ async def run_vision_workflow(
                 scrolled_top = await call_helper(
                     f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Home']}}], "
                     f"label={f'{code}_recheck'!r}, with_links=True, with_controls=True, with_grid=True, "
-                    f"wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
+                    f"max_links=15, wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
                 check_data = await observe(
                     f"Kiểm tra lại trạng thái hiện tại của phiếu {code}. "
+                    "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                     'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
                     '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
                     [scrolled_top["annotated"]],

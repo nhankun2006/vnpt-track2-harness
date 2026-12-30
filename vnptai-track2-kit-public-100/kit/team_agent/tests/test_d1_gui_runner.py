@@ -563,6 +563,285 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
         # 1 initial list read (reused after PDF via same_view=True) + 1 post-page audit read.
         self.assertEqual(list_reads, 2)
 
+    def test_clean_reason_and_status_matches_normalization(self):
+        self.assertEqual(d1_gui_runner._clean_reason("VUOT HAN MUC"), "VUOT_HAN_MUC")
+        self.assertEqual(d1_gui_runner._clean_reason("vuot-han-muc"), "VUOT_HAN_MUC")
+        self.assertEqual(d1_gui_runner._clean_reason("  VUOT_HAN_MUC.  "), "VUOT_HAN_MUC")
+        self.assertIsNone(d1_gui_runner._clean_reason("VUOT_HAN_MUC | THIEU_DAU"))
+        self.assertTrue(d1_gui_runner._status_matches("rejected", "VUOT HAN MUC", "reject", "VUOT_HAN_MUC"))
+        self.assertTrue(d1_gui_runner._status_matches("rejected", "vuot-han-muc.", "reject", "VUOT_HAN_MUC"))
+        self.assertFalse(d1_gui_runner._status_matches("rejected", "WRONG REASON", "reject", "VUOT_HAN_MUC"))
+        self.assertFalse(d1_gui_runner._status_matches("rejected", "VUOT_HAN_MUC | THIEU_DAU", "reject", "VUOT_HAN_MUC"))
+
+    async def test_call_helper_recovers_from_truncated_stdout_preview(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            huge_links = {f"L{i}": [100 + i, 200] for i in range(1, 220)}
+            full_payload = {
+                "path": str(root / "l0.png"),
+                "annotated": str(root / "l0.png"),
+                "sha256": "h_big",
+                "viewport_changed": True,
+                "same_view": None,
+                "links": huge_links,
+                "scrolled": False,
+                "bottom_annotated": None,
+                "bottom_links": {},
+                "doc_zoom": None,
+                "padding": "x" * 2000,
+            }
+            full_json = json.dumps(full_payload, ensure_ascii=False, separators=(",", ":"))
+            self.assertGreater(len(full_json), 3500)
+            stdout_file = root / "full.stdout"
+            stdout_file.write_text(full_json + "\n", encoding="utf-8")
+
+            chunk_reads = 0
+
+            async def fake_tool(name, args):
+                nonlocal chunk_reads
+                if name == "view_image":
+                    return "ok", "data:image/png;base64,fake"
+                code = args["code"]
+                if "with open(" in code and "_f.seek(" in code:
+                    chunk_reads += 1
+                    import io
+                    from contextlib import redirect_stdout
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        exec(code, {})
+                    return f"exit_code: 0\nstdout:\n{buf.getvalue()}\nstderr:\n", None
+                if "label='list_0'" in code:
+                    preview = full_json[:1300]
+                    return (
+                        f"exit_code: 0\nstdout:\n{preview}\n"
+                        f"[Preview only. Full stdout: {stdout_file}. Aggregate locally and verify coverage.]\nstderr:\n",
+                        None,
+                    )
+                if "open_policy_pdf_pages" in code:
+                    return "exit_code: 0\nstdout:\n" + json.dumps({
+                        "opened_visually": True, "page_paths": [str(root / "p1.png")], "warnings": [],
+                    }), None
+                if "finalize_gui_report" in code:
+                    return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": str(root / "l0r.png"), "annotated": str(root / "l0r.png"), "sha256": "h_big",
+                    "viewport_changed": False, "same_view": True, "links": {},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+
+            async def read_fn(content):
+                text = content[0]["text"]
+                if "Đây là trang danh sách" in text:
+                    return json.dumps({"policy_link": "L1", "vouchers": [], "next_page": None})
+                if "Đọc KỸ toàn bộ" in text:
+                    return json.dumps({
+                        "limit": 10_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"},
+                        "valid_codes": ["VUOT_HAN_MUC"],
+                    })
+                raise AssertionError(text[:120])
+
+            ok = await d1_gui_runner.run_vision_workflow(
+                "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
+                str(root),
+                fake_tool,
+                read_fn,
+            )
+            self.assertTrue(ok)
+            self.assertGreaterEqual(chunk_reads, 2)
+
+    async def test_prepare_gui_screen_compact_links_and_same_view_tolerance(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            token = root / ".gui_token"
+            token.write_text("test-token")
+            work = root / "gui_work"
+            state = {"mode": "base"}
+
+            def render():
+                im = Image.new("RGB", (1280, 720), "#f8fafc")
+                draw = ImageDraw.Draw(im)
+                draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+                draw.text((260, 180), "PC-4501", fill="#1d4ed8")
+                draw.text((260, 250), "PC-4502", fill="#1d4ed8")
+                if state["mode"] == "chrome_and_visited":
+                    # Top Chrome bar change (y < 92) + tiny visited link tint (< 1.5% body change)
+                    draw.rectangle((0, 0, 1280, 88), fill="#cbd5e1")
+                    draw.rectangle((260, 180, 320, 194), fill="#6b21a8")
+                elif state["mode"] == "body_changed":
+                    # Major body content change
+                    draw.rectangle((250, 160, 1200, 620), fill="#111827")
+                out = root / "shot.png"
+                im.save(out)
+                return out.read_bytes()
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_GET(self):
+                    data = render()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    self.send_response(204)
+                    self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{server.server_address[1]}"
+            try:
+                base = d1_gui.prepare_gui_screen(
+                    label="base", with_links=True, with_grid=False,
+                    work_dir=work, base_url=base_url, token_file=token,
+                )
+                self.assertTrue(base["links"])
+                for coords in base["links"].values():
+                    self.assertEqual(len(coords), 2)
+                    self.assertTrue(all(type(v) is int for v in coords))
+
+                state["mode"] = "chrome_and_visited"
+                minor = d1_gui.prepare_gui_screen(
+                    label="minor", with_links=True, with_grid=False,
+                    compare_to=base["path"], work_dir=work, base_url=base_url, token_file=token,
+                )
+                self.assertTrue(minor["same_view"])
+
+                state["mode"] = "body_changed"
+                major = d1_gui.prepare_gui_screen(
+                    label="major", with_links=False, with_grid=False,
+                    compare_to=base["path"], work_dir=work, base_url=base_url, token_file=token,
+                )
+                self.assertFalse(major["same_view"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    async def test_same_view_preserves_turn1_links_without_rereading_list(self):
+        events = []
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", "data:image/png;base64,fake"
+            code = args["code"]
+            if "label='list_0'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L1": [300, 50], "L2": [310, 175]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "open_policy_pdf_pages" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
+                }), None
+            if "label='list_p0_r'" in code:
+                # Deliberately shift links in refreshed response: same_view=True must keep Turn 1's [310, 175].
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0r.png", "annotated": "/tmp/l0r.png", "sha256": "h0_minor",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {"L1": [300, 50], "L2": [999, 699]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "_det" in code:
+                events.append(code)
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/d.png", "annotated": "/tmp/d.png", "sha256": "hd",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"K1": [325, 240]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {},
+                    "doc_zoom": "/tmp/doc.png",
+                    "doc_red_ink": {"red_ink_px": 0, "stamp_like": False},
+                }), None
+            if "finalize_gui_report" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            return "exit_code: 0\nstdout:\n" + json.dumps({
+                "path": "/tmp/x.png", "annotated": "/tmp/x.png", "sha256": "hx",
+                "viewport_changed": True, "same_view": None,
+                "links": {}, "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+            }), None
+
+        list_reads = 0
+
+        async def read_fn(content):
+            nonlocal list_reads
+            text = content[0]["text"]
+            if "Đây là trang danh sách" in text:
+                list_reads += 1
+                vouchers = [{"code": "PC-7", "link": "L2"}] if list_reads == 1 else []
+                return json.dumps({"policy_link": "L1", "vouchers": vouchers, "next_page": None})
+            if "Đọc KỸ toàn bộ" in text:
+                return json.dumps({
+                    "limit": 10_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"},
+                    "valid_codes": ["VUOT_HAN_MUC"],
+                })
+            if "Đọc chi tiết phiếu chi" in text:
+                self.assertIn("gần như KHÔNG thấy pixel mực đỏ", text)
+                return json.dumps({
+                    "code": "PC-7", "department": "Phòng Kỹ thuật", "status": "Chờ duyệt",
+                    "amount": 5_000_000, "has_head_signature": True, "has_director_signature": True,
+                    "has_director_stamp": True, "ui_mode": "buttons", "action_on_bottom": False,
+                    "approve_point": "K1",
+                })
+            return json.dumps({"needs_confirm": False, "code": "PC-7", "status": "Đã duyệt", "reason": None})
+
+        ok = await d1_gui_runner.run_vision_workflow(
+            "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
+            "/tmp",
+            fake_tool,
+            read_fn,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(list_reads, 2)
+        self.assertTrue(any("'x': 310, 'y': 175" in c for c in events), events)
+
+    def test_detect_doc_red_ink(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Stamp-like red circular ring in interior.
+            p_stamp = root / "stamp.png"
+            im = Image.new("RGB", (600, 320), "#ffffff")
+            draw = ImageDraw.Draw(im)
+            draw.ellipse((240, 100, 350, 210), outline="#c81e1e", width=4)
+            draw.ellipse((254, 114, 336, 196), outline="#c81e1e", width=2)
+            draw.text((272, 148), "DA KY", fill="#c81e1e")
+            im.save(p_stamp)
+            res_stamp = d1_gui._detect_doc_red_ink(p_stamp)
+            self.assertTrue(res_stamp["stamp_like"], res_stamp)
+
+            # 2) Blank / black text only.
+            p_blank = root / "blank.png"
+            im = Image.new("RGB", (600, 320), "#ffffff")
+            draw = ImageDraw.Draw(im)
+            draw.text((80, 120), "Phieu chi so PC-100 - 5.000.000 VND", fill="#111827")
+            im.save(p_blank)
+            res_blank = d1_gui._detect_doc_red_ink(p_blank)
+            self.assertIs(res_blank["stamp_like"], False, res_blank)
+
+            # 3) Red outer border frame only (cropped out by 5%..95% interior).
+            p_border = root / "border.png"
+            im = Image.new("RGB", (600, 320), "#ffffff")
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((4, 4, 595, 315), outline="#dc2626", width=6)
+            im.save(p_border)
+            res_border = d1_gui._detect_doc_red_ink(p_border)
+            self.assertIs(res_border["stamp_like"], False, res_border)
+
+            # 4) Solid red rectangular button only (filtered out by 20x20 block density > 0.72).
+            p_btn = root / "button.png"
+            im = Image.new("RGB", (600, 320), "#ffffff")
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((200, 120, 340, 180), fill="#dc2626")
+            im.save(p_btn)
+            res_btn = d1_gui._detect_doc_red_ink(p_btn)
+            self.assertIs(res_btn["stamp_like"], False, res_btn)
+
 
 if __name__ == "__main__":
     unittest.main()
