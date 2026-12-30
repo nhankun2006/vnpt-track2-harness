@@ -24,7 +24,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import d1_gui, d1_gui_runner, d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
+from team_agent import d1_fast, d1_gui, d1_gui_runner, d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
 from team_agent import d5_desktop, oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
@@ -1354,6 +1354,21 @@ class TeamAgent(BaseAgent):
                 if not result.startswith("exit_code: 0\n") or "D6 verified" not in result:
                     raise RuntimeError("D6 verification failed, check last write before retry")
                 return
+            if route and route.family in d1_fast.FAMILIES and d1_fast.enabled():
+                tool = self._oracle_tool("d1_fast", route, environment, deadline, steps)
+
+                async def read_images(prompt, images, max_tokens):
+                    record = {"oracle_family": route.family}
+                    steps.append(record)
+                    content = [{"type": "text", "text": prompt}]
+                    content += [{"type": "image_url", "image_url": {"url": image}} for image in images]
+                    await call_model(record, max_tokens=max_tokens,
+                                     messages=[{"role": "user", "content": content}])
+                    return record["content"]
+
+                if await d1_fast.run(route.family, instruction, self._runtime.libraries, tool, read_images):
+                    return
+                self._save(steps, secret)
             if (route and route.family == "d1.duyet-phieu-chi-gui"
                     and {"requests", "PIL"}.issubset(self._runtime.libraries)):
                 tool = self._oracle_tool("d1_gui", route, environment, deadline, steps)
