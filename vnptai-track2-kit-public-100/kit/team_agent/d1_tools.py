@@ -18,7 +18,7 @@ import re
 import tempfile
 import time
 import unicodedata
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 D1_FAMILIES = (
     "d1.cap-nhat-gia-hang-loat",
@@ -322,17 +322,27 @@ def parse_html_forms(html_text: str, *, base_url: str = "") -> list[dict]:
 
 
 def extract_pagination_links(html_text: str, current_url: str) -> list[str]:
-    """Return distinct same-origin pagination links on the same path ordered by page number."""
+    """Return distinct same-origin pagination links preserving non-page query params.
+
+    - Rejects links whose non-pagination query parameters differ from ``current_url``
+      (e.g. prevents following unrelated ``/erp?m=ncc`` while paginating ``/erp?m=hang-hoa``).
+    - If numeric page links have gaps (e.g. ``1, 2, ..., 10``), synthesizes intermediate
+      pages ``2..max_page`` preserving all non-pagination query parameters.
+    """
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html_text or "", "html.parser")
     cur = urlsplit(current_url)
     cur_origin = (cur.scheme, cur.netloc)
-    cur_qs = parse_qs(cur.query)
-    cur_has_page = any(key in cur_qs for key in ("trang", "page", "p"))
+    cur_qs = parse_qs(cur.query, keep_blank_values=False)
+    page_keys = ("trang", "page", "p")
+    cur_base_qs = {k: sorted(v) for k, v in cur_qs.items() if k not in page_keys}
+    cur_has_page = any(key in cur_qs for key in page_keys)
     found: dict[int, str] = {}
     fallback: list[str] = []
-    seen: set[str] = {current_url}
+    seen: set[str] = {current_url.split("#", 1)[0]}
+    detected_page_key: str | None = next((k for k in page_keys if k in cur_qs), None)
+    max_page = 0
 
     candidates = soup.select(".trang a[href]")
     if not candidates:
@@ -342,31 +352,50 @@ def extract_pagination_links(html_text: str, current_url: str) -> list[str]:
         href = (a.get("href") or "").strip()
         if not href or href.startswith("#") or href.lower().startswith("javascript:"):
             continue
-        full = urljoin(current_url, href)
+        full = urljoin(current_url, href).split("#", 1)[0]
         parts = urlsplit(full)
         if (parts.scheme, parts.netloc) != cur_origin or parts.path != cur.path:
             continue
-        clean_url = full.split("#", 1)[0]
-        if clean_url in seen:
+        qs = parse_qs(parts.query, keep_blank_values=False)
+        link_base_qs = {k: sorted(v) for k, v in qs.items() if k not in page_keys}
+        if link_base_qs != cur_base_qs:
             continue
-        qs = parse_qs(parts.query)
+        if full in seen:
+            continue
         page_num = None
-        for key in ("trang", "page", "p"):
+        for key in page_keys:
             if key in qs and qs[key] and qs[key][0].isdigit():
                 page_num = int(qs[key][0])
+                detected_page_key = detected_page_key or key
                 break
         label = a.get_text(strip=True)
         if page_num is None and label.isdigit():
             page_num = int(label)
+        if page_num is not None:
+            max_page = max(max_page, page_num)
         if page_num == 1 and not cur_has_page:
-            seen.add(clean_url)
+            seen.add(full)
             continue
         if page_num is not None:
-            found.setdefault(page_num, clean_url)
-            seen.add(clean_url)
+            found.setdefault(page_num, full)
+            seen.add(full)
         elif a.find_parent(class_="trang") is not None:
-            fallback.append(clean_url)
-            seen.add(clean_url)
+            fallback.append(full)
+            seen.add(full)
+
+    # Synthesize intermediate pages when pagination bar renders ellipsis gaps (e.g. 1, 2, ..., 10).
+    if detected_page_key and max_page > 1:
+        base_pairs = [(k, val) for k, vals in cur_qs.items() if k not in page_keys for val in vals]
+        for pnum in range(1, max_page + 1):
+            if pnum == 1 and not cur_has_page:
+                continue
+            if pnum not in found:
+                query = urlencode([*base_pairs, (detected_page_key, str(pnum))])
+                synth = urlunsplit((cur.scheme, cur.netloc, cur.path, query, ""))
+                if synth not in seen:
+                    found[pnum] = synth
+                    seen.add(synth)
+
     return [found[n] for n in sorted(found)] + fallback
 
 
@@ -491,16 +520,43 @@ class ErpClient:
             if not batch or int(next_offset) != offset:
                 raise RuntimeError(f"Unexpected pagination cursor at {path}: offset={offset}, nextOffset={next_offset}")
 
-    def get_html_paginated(self, path: str) -> list[dict]:
-        first_url = self._resolve(path)
-        first = self.get(first_url)
-        pages = [first]
-        visited = {first_url}
-        for next_url in extract_pagination_links(first["text"], first_url):
-            if next_url in visited:
-                continue
-            visited.add(next_url)
-            pages.append(self.get(next_url))
+    def get_html_paginated(self, path: str, *, max_pages: int = 200) -> list[dict]:
+        """Follow pagination links via BFS so multi-window paginators fetch 100% of pages."""
+        start_url = self._resolve(path).split("#", 1)[0]
+        start_parts = urlsplit(start_url)
+        start_qs = parse_qs(start_parts.query, keep_blank_values=False)
+        page_keys = ("trang", "page", "p")
+        start_base_qs = {k: sorted(v) for k, v in start_qs.items() if k not in page_keys}
+        start_is_page1 = not any(k in start_qs for k in page_keys)
+
+        def _is_canonical_page1(url: str) -> bool:
+            if not start_is_page1:
+                return False
+            parts = urlsplit(url)
+            if (parts.scheme, parts.netloc, parts.path) != (start_parts.scheme, start_parts.netloc, start_parts.path):
+                return False
+            qs = parse_qs(parts.query, keep_blank_values=False)
+            base_qs = {k: sorted(v) for k, v in qs.items() if k not in page_keys}
+            if base_qs != start_base_qs:
+                return False
+            pvals = [qs[k][0] for k in page_keys if k in qs and qs[k]]
+            return pvals == ["1"]
+
+        queue: list[str] = [start_url]
+        visited: set[str] = {start_url}
+        pages: list[dict] = []
+        while queue:
+            if len(pages) >= max_pages:
+                raise RuntimeError(f"Exceeded max_pages ({max_pages}) while paginating {path}")
+            url = queue.pop(0)
+            page = self.get(url)
+            pages.append(page)
+            for next_url in extract_pagination_links(page["text"], url):
+                clean = next_url.split("#", 1)[0]
+                if clean in visited or _is_canonical_page1(clean):
+                    continue
+                visited.add(clean)
+                queue.append(clean)
         return pages
 
     def post_json(
@@ -736,6 +792,33 @@ def read_pdf_text(path: str | Path, *, layout: bool = True) -> dict:
         "has_text": bool(full),
         "pages": pages,
         "text": full,
+    }
+
+
+def read_pdf_chunk(
+    path: str | Path,
+    *,
+    start: int = 0,
+    length: int = 2400,
+    layout: bool = False,
+) -> dict:
+    """Read a bounded slice of PDF text guaranteed to fit under Code Mode stdout limits."""
+    if type(start) is not int or start < 0:
+        raise ValueError("start must be an integer >= 0")
+    if type(length) is not int or not (100 <= length <= 2600):
+        raise ValueError("length must be an integer between 100 and 2600")
+    parsed = read_pdf_text(path, layout=layout)
+    text = parsed["text"]
+    total = len(text)
+    end = min(total, start + length)
+    return {
+        "path": parsed["path"],
+        "total_chars": total,
+        "start": start,
+        "end": end,
+        "has_more": end < total,
+        "next_start": end if end < total else None,
+        "text": text[start:end],
     }
 
 
@@ -1195,6 +1278,103 @@ def gui_click(point: list[int] | tuple[int, int]) -> dict:
 click = gui_click
 
 
+_GUI_KEY_ALIASES: dict[str, str] = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "shift": "shift",
+    "super": "super",
+    "meta": "super",
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "del": "Delete",
+    "delete": "Delete",
+    "home": "Home",
+    "end": "End",
+    "pgup": "Page_Up",
+    "page_up": "Page_Up",
+    "pageup": "Page_Up",
+    "pgdn": "Page_Down",
+    "page_down": "Page_Down",
+    "pagedown": "Page_Down",
+    "left": "Left",
+    "right": "Right",
+    "up": "Up",
+    "down": "Down",
+}
+_GUI_NAMED_KEYS = frozenset(
+    {
+        "ctrl",
+        "alt",
+        "shift",
+        "super",
+        "Return",
+        "Escape",
+        "Tab",
+        "space",
+        "BackSpace",
+        "Delete",
+        "Home",
+        "End",
+        "Page_Up",
+        "Page_Down",
+        "Left",
+        "Right",
+        "Up",
+        "Down",
+        *(f"F{i}" for i in range(1, 13)),
+    }
+)
+
+
+def normalize_gui_key(raw: str | list[str] | tuple[str, ...]) -> list[str]:
+    """Normalize key specs (e.g. ``'alt+Left'`` or ``['alt', 'Left']``) into API ``keys`` list.
+
+    The desktop ``POST /v1/action`` API expects ``{"type": "key", "keys": ["alt", "Left"]}``
+    (sending raw ``{"key": "alt+Left"}`` returns HTTP 400).
+    """
+    if isinstance(raw, str):
+        if "|" in raw:
+            raise ValueError("Key contains '|'. Pass ONE concrete key or combo, never copy an enum list.")
+        parts = [p.strip() for p in raw.split("+")]
+    elif isinstance(raw, (list, tuple)):
+        parts = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError(f"Key element must be str, got {type(item).__name__}")
+            if "|" in item:
+                raise ValueError("Key contains '|'. Pass ONE concrete key or combo, never copy an enum list.")
+            parts.extend(p.strip() for p in item.split("+"))
+    else:
+        raise ValueError(f"Key must be str or list[str], got {type(raw).__name__}")
+
+    if not parts or any(not p for p in parts):
+        raise ValueError(f"Empty key token in {raw!r}")
+
+    normalized: list[str] = []
+    for part in parts:
+        low = part.lower()
+        if low in _GUI_KEY_ALIASES:
+            normalized.append(_GUI_KEY_ALIASES[low])
+        elif part in _GUI_NAMED_KEYS:
+            normalized.append(part)
+        elif re.fullmatch(r"f(?:[1-9]|1[0-2])", low):
+            normalized.append(low.upper())
+        elif len(part) == 1 and part.isascii() and part.isalnum():
+            normalized.append(part)
+        else:
+            raise ValueError(
+                f"Unsupported GUI key token {part!r}. Allowed modifiers/keys: ctrl, alt, shift, Tab, Return, Escape, "
+                "Page_Up, Page_Down, Home, End, Left, Right, Up, Down, BackSpace, Delete, space, F1-F12, or ASCII alnum."
+            )
+    return normalized
+
+
 def gui_desktop_batch(actions: list[dict], report: dict | None = None) -> None:
     """Execute a batch of GUI actions and capture a screenshot, or write ``report``.
 
@@ -1212,14 +1392,18 @@ def gui_desktop_batch(actions: list[dict], report: dict | None = None) -> None:
         return
     headers = {"Authorization": "Bearer " + Path("/app/.gui_token").read_text(encoding="utf-8").strip()}
     base = "http://gui.local:8000/v1/"
-    for action in actions:
+    for raw_action in actions:
+        action = dict(raw_action)
+        if action.get("type") == "key" and "keys" not in action and "key" in action:
+            action["keys"] = normalize_gui_key(action.pop("key"))
         response = requests.post(base + "action", headers=headers, json=action, timeout=8, allow_redirects=False)
         if response.status_code == 422 and "type" in action:
             payload = dict(action)
             payload["action"] = payload.pop("type")
             response = requests.post(base + "action", headers=headers, json=payload, timeout=8, allow_redirects=False)
         if response.status_code not in (200, 204):
-            raise RuntimeError(f"GUI action failed ({response.status_code})")
+            detail = _clip(response.text, 200) if response.text else ""
+            raise RuntimeError(f"GUI action failed ({response.status_code}){': ' + detail if detail else ''}")
         time.sleep(0.25)
     time.sleep(0.5)
     image = requests.get(base + "screenshot", headers=headers, timeout=8, allow_redirects=False)
@@ -1238,8 +1422,14 @@ def compare_images(
     path_b: str | Path,
     *,
     viewport_box: tuple[int, int, int, int] = (0, 36, 1280, 690),
+    min_changed_px: int = 1200,
+    min_changed_ratio: float = 0.0015,
 ) -> dict:
-    """Compare two screenshots over both full frame and inner viewport (ignoring panel clock ticks)."""
+    """Compare two screenshots over both full frame and inner viewport.
+
+    Ignores top-panel clock ticks and small X11 mouse-cursor movement diffs (~350-770 px,
+    ratio ~0.0004-0.0009) so ``viewport_changed`` only fires on meaningful UI updates.
+    """
     from PIL import Image, ImageChops
 
     sha_a = _file_sha256(path_a)
@@ -1247,7 +1437,9 @@ def compare_images(
     if sha_a == sha_b:
         return {
             "screen_changed": False,
+            "minor_change": False,
             "viewport_changed": False,
+            "changed_px": 0,
             "changed_ratio": 0.0,
             "diff_bbox": None,
             "sha256_before": sha_a,
@@ -1259,7 +1451,9 @@ def compare_images(
         if a.size != b.size:
             return {
                 "screen_changed": True,
+                "minor_change": True,
                 "viewport_changed": True,
+                "changed_px": b.width * b.height,
                 "changed_ratio": 1.0,
                 "diff_bbox": [0, 0, b.width, b.height],
                 "sha256_before": sha_a,
@@ -1276,7 +1470,9 @@ def compare_images(
         if vp_bbox is None:
             return {
                 "screen_changed": full_bbox is not None,
+                "minor_change": False,
                 "viewport_changed": False,
+                "changed_px": 0,
                 "changed_ratio": 0.0,
                 "diff_bbox": None,
                 "sha256_before": sha_a,
@@ -1290,7 +1486,9 @@ def compare_images(
         abs_bbox = [vp_bbox[0] + x0, vp_bbox[1] + y0, vp_bbox[2] + x0, vp_bbox[3] + y0]
         return {
             "screen_changed": True,
-            "viewport_changed": ratio > 0.0002 or changed_px >= 20,
+            "minor_change": bool(changed_px >= 20),
+            "viewport_changed": bool(changed_px >= min_changed_px or ratio >= min_changed_ratio),
+            "changed_px": changed_px,
             "changed_ratio": ratio,
             "diff_bbox": abs_bbox,
             "sha256_before": sha_a,
@@ -1305,8 +1503,9 @@ def overlay_coord_grid(
     step: int = 80,
     region: tuple[int, int, int, int] | None = None,
     scale: float = 1.0,
+    markers: list[tuple[int, int, str]] | None = None,
 ) -> dict:
-    """Draw labeled X/Y coordinate grid lines onto a desktop screenshot or zoomed region."""
+    """Draw labeled X/Y coordinate grid lines (and optional markers) onto a screenshot."""
     from PIL import Image, ImageDraw
 
     if step < 20:
@@ -1330,21 +1529,32 @@ def overlay_coord_grid(
             )
         overlay = crop.convert("RGBA")
         draw = ImageDraw.Draw(overlay)
-        font = _load_font(max(12, min(18, int(12 * max(1.0, scale)))))
+        font = _load_font(max(11, min(16, int(11 * max(1.0, scale)))))
 
         first_x = ((rx0 + step - 1) // step) * step
         for gx in range(first_x, rx1, step):
             lx = int(round((gx - rx0) * scale))
-            draw.line([(lx, 0), (lx, overlay.height - 1)], fill=(220, 40, 40, 140), width=1)
-            draw.rectangle([lx + 1, 2, lx + 38, 18], fill=(220, 40, 40, 200))
-            draw.text((lx + 3, 3), str(gx), fill=(255, 255, 255, 255), font=font)
+            draw.line([(lx, 0), (lx, overlay.height - 1)], fill=(220, 40, 40, 130), width=1)
+            draw.rectangle([lx + 1, 1, lx + 34, 15], fill=(220, 40, 40, 210))
+            draw.text((lx + 3, 2), str(gx), fill=(255, 255, 255, 255), font=font)
 
         first_y = ((ry0 + step - 1) // step) * step
         for gy in range(first_y, ry1, step):
             ly = int(round((gy - ry0) * scale))
-            draw.line([(0, ly), (overlay.width - 1, ly)], fill=(30, 110, 220, 140), width=1)
-            draw.rectangle([2, ly + 1, 38, ly + 17], fill=(30, 110, 220, 200))
-            draw.text((4, ly + 2), str(gy), fill=(255, 255, 255, 255), font=font)
+            draw.line([(0, ly), (overlay.width - 1, ly)], fill=(30, 110, 220, 130), width=1)
+            draw.rectangle([1, ly + 1, 32, ly + 15], fill=(30, 110, 220, 210))
+            draw.text((3, ly + 2), str(gy), fill=(255, 255, 255, 255), font=font)
+
+        if markers:
+            for mx, my, label in markers:
+                if not (rx0 <= mx < rx1 and ry0 <= my < ry1):
+                    continue
+                lx = int(round((mx - rx0) * scale))
+                ly = int(round((my - ry0) * scale))
+                draw.ellipse([lx - 5, ly - 5, lx + 5, ly + 5], outline=(0, 170, 60, 240), width=2)
+                if label:
+                    draw.rectangle([lx + 7, ly - 9, lx + 7 + max(18, len(label) * 7 + 4), ly + 8], fill=(0, 140, 50, 220))
+                    draw.text((lx + 9, ly - 7), str(label), fill=(255, 255, 255, 255), font=font)
 
         target = Path(out_path)
         size = _save_png_bounded(overlay.convert("RGB"), target, max_dim=MAX_SHEET_DIM)
@@ -1353,6 +1563,110 @@ def overlay_coord_grid(
             "size": size,
             "step": step,
             "region": list(region) if region is not None else None,
+        }
+
+
+def detect_gui_links(
+    image_path: str | Path,
+    *,
+    max_links: int = 30,
+) -> dict:
+    """Detect visual theme and blue hyperlink bounding boxes from a 1280x720 screenshot.
+
+    Pure PIL pixel inspection of the screenshot only — never accesses any backend/DB.
+    """
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        px = rgb.load()
+
+        def _sample(sx: int, sy: int) -> tuple[int, int, int]:
+            return px[max(0, min(w - 1, sx)), max(0, min(h - 1, sy))]
+
+        side_r, side_g, side_b = _sample(5, min(400, h - 1))
+        top_r, top_g, top_b = _sample(5, min(100, h - 1))
+        if side_r < 70 and side_g < 80 and side_b < 100:
+            theme = "sidebar"
+        elif top_b > top_g + 10 and top_r < 80:
+            theme = "erp"
+        elif top_r > 235 and top_g > 235 and top_b > 235:
+            theme = "classic"
+        else:
+            theme = "unknown"
+
+        y_start = min(56, h)
+        y_end = min(685, h)
+        x_start = 210 if theme == "sidebar" and w > 260 else 0
+        x_end = w
+
+        # Scan for Chromium-style blue text runs (b - r > 40 and b > 110).
+        row_spans: dict[int, list[tuple[int, int]]] = {}
+        for y in range(y_start, y_end):
+            spans: list[tuple[int, int]] = []
+            run_x0 = None
+            gap = 0
+            for x in range(x_start, x_end):
+                r, g, b = px[x, y]
+                is_blue = (b - r > 40) and (b > 110) and (b >= g - 10)
+                if is_blue:
+                    if run_x0 is None:
+                        run_x0 = x
+                    gap = 0
+                else:
+                    if run_x0 is not None:
+                        gap += 1
+                        if gap > 14:
+                            end_x = x - gap + 1
+                            if end_x - run_x0 >= 22:
+                                spans.append((run_x0, end_x))
+                            run_x0 = None
+                            gap = 0
+            if run_x0 is not None:
+                end_x = x_end - gap
+                if end_x - run_x0 >= 22:
+                    spans.append((run_x0, end_x))
+            if spans:
+                row_spans[y] = spans
+
+        # Cluster vertically adjacent overlapping spans into link bounding boxes.
+        clusters: list[list[int]] = []
+        for y in sorted(row_spans):
+            for sx0, sx1 in row_spans[y]:
+                merged = False
+                for box in clusters:
+                    if y - box[3] <= 3 and sx0 <= box[2] + 10 and sx1 >= box[0] - 10:
+                        box[0] = min(box[0], sx0)
+                        box[1] = min(box[1], y)
+                        box[2] = max(box[2], sx1)
+                        box[3] = max(box[3], y)
+                        merged = True
+                        break
+                if not merged:
+                    clusters.append([sx0, y, sx1, y])
+
+        # Filter out tall solid blue buttons/headers; keep text-line-height links.
+        links: list[dict] = []
+        for bx0, by0, bx1, by1 in clusters:
+            bw, bh = bx1 - bx0, by1 - by0 + 1
+            if bw < 28 or bh < 4 or bh > 26:
+                continue
+            links.append(
+                {
+                    "x": (bx0 + bx1) // 2,
+                    "y": (by0 + by1) // 2,
+                    "bbox": [bx0, by0, bx1, by1],
+                }
+            )
+        links.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+        links = links[:max_links]
+        header_links = [lk for lk in links if lk["y"] < 300]
+        table_links = [lk for lk in links if lk["y"] >= 300]
+        return {
+            "theme": theme,
+            "header_links": header_links,
+            "table_links": table_links,
         }
 
 
@@ -1365,20 +1679,49 @@ def _validate_gui_action(action: dict) -> dict:
         raise ValueError("Provide a single concrete action type (do not copy pipe-delimited lists like 'click|key').")
     if kind not in ALLOWED_GUI_ACTIONS:
         raise ValueError(f"Unsupported GUI action {kind!r}. Choose one of: {', '.join(sorted(ALLOWED_GUI_ACTIONS))}")
-    for field in ("control", "key"):
-        if field in act and isinstance(act[field], str) and "|" in act[field]:
-            raise ValueError(
-                f"Field {field!r} contains '|'. Pass ONE concrete value, never copy an enum list."
-            )
+    if "control" in act and isinstance(act["control"], str) and "|" in act["control"]:
+        raise ValueError("Field 'control' contains '|'. Pass ONE concrete value, never copy an enum list.")
     if kind in ("click", "double_click"):
         x, y = act.get("x"), act.get("y")
         if type(x) is not int or type(y) is not int or not (0 <= x < DESKTOP_WIDTH and 0 <= y < DESKTOP_HEIGHT):
             raise ValueError(f"Invalid {kind} coordinates: x={x!r}, y={y!r}")
-    if kind == "type" and not isinstance(act.get("text"), str):
-        raise ValueError("type action requires string field 'text'")
-    if kind == "key" and (not isinstance(act.get("key"), str) or not act["key"].strip()):
-        raise ValueError("key action requires non-empty string field 'key'")
+    elif kind == "drag":
+        for coord_pair in (("x1", "y1"), ("x2", "y2"), ("x", "y")):
+            if coord_pair[0] in act or coord_pair[1] in act:
+                cx, cy = act.get(coord_pair[0]), act.get(coord_pair[1])
+                if type(cx) is not int or type(cy) is not int or not (0 <= cx < DESKTOP_WIDTH and 0 <= cy < DESKTOP_HEIGHT):
+                    raise ValueError(f"Invalid drag coordinates {coord_pair}: ({cx!r}, {cy!r})")
+    elif kind == "type":
+        if not isinstance(act.get("text"), str):
+            raise ValueError("type action requires string field 'text'")
+    elif kind == "key":
+        if "keys" in act:
+            act["keys"] = normalize_gui_key(act["keys"])
+            act.pop("key", None)
+        elif "key" in act:
+            act["keys"] = normalize_gui_key(act.pop("key"))
+        else:
+            raise ValueError("key action requires 'keys' (list[str]) or 'key' (str)")
+    elif kind == "scroll":
+        x, y = act.get("x", 640), act.get("y", 360)
+        if type(x) is not int or type(y) is not int or not (0 <= x < DESKTOP_WIDTH and 0 <= y < DESKTOP_HEIGHT):
+            raise ValueError(f"Invalid scroll coordinates: x={x!r}, y={y!r}")
+        dy = act.get("dy")
+        dx = act.get("dx")
+        if dy is None and dx is None:
+            raise ValueError("scroll action requires numeric 'dy' or 'dx'")
+        if (dy is not None and (isinstance(dy, bool) or not isinstance(dy, (int, float)))) or (
+            dx is not None and (isinstance(dx, bool) or not isinstance(dx, (int, float)))
+        ):
+            raise ValueError("scroll 'dy'/'dx' must be numeric")
+    elif kind == "wait":
+        secs = act.get("seconds")
+        ms = act.get("ms")
+        val = secs if secs is not None else ms
+        if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            raise ValueError("wait action requires positive numeric 'seconds' or 'ms'")
     act["type"] = kind
+    act.pop("action", None)
     return act
 
 
@@ -1389,7 +1732,7 @@ def _action_signature(actions: list[dict]) -> str:
         if kind in ("click", "double_click"):
             parts.append(f"{kind}:{a['x'] // 10 * 10},{a['y'] // 10 * 10}")
         elif kind == "key":
-            parts.append(f"key:{a['key']}")
+            parts.append(f"key:{'+'.join(a['keys'])}")
         elif kind == "type":
             parts.append(f"type:{a['text'][:40]}")
         else:
@@ -1519,6 +1862,10 @@ class GuiClient:
                 before_path = before_copy
 
         for act in validated:
+            if act["type"] == "wait":
+                delay = float(act["seconds"]) if "seconds" in act else float(act["ms"]) / 1000.0
+                time.sleep(max(0.0, delay))
+                continue
             res = requests.post(
                 f"{self.base_url}/v1/action",
                 headers=self._headers(),
@@ -1537,7 +1884,10 @@ class GuiClient:
                     allow_redirects=False,
                 )
             if res.status_code not in (200, 204):
-                raise RuntimeError(f"GUI action {act['type']} failed (HTTP {res.status_code})")
+                detail = _clip(res.text, 200) if res.text else ""
+                raise RuntimeError(
+                    f"GUI action {act['type']} failed (HTTP {res.status_code}){': ' + detail if detail else ''}"
+                )
             if len(validated) > 1:
                 time.sleep(0.2)
 
@@ -1546,7 +1896,13 @@ class GuiClient:
 
         target = Path(save_path) if save_path is not None else self.work_dir / "gui_after.png"
         self._fetch_png(target)
-        diff = compare_images(before_path, target)
+        only_type = all(a["type"] == "type" for a in validated)
+        diff = compare_images(
+            before_path,
+            target,
+            min_changed_px=150 if only_type else 1200,
+            min_changed_ratio=0.0002 if only_type else 0.0015,
+        )
 
         sig = _action_signature(validated)
         if sig == state.get("last_action_sig"):
@@ -1565,17 +1921,23 @@ class GuiClient:
 
         warnings: list[str] = []
         if not diff["viewport_changed"]:
-            warnings.append(
-                "Screen viewport did not change after action; click may have missed or key had no effect."
-            )
+            if diff.get("minor_change"):
+                warnings.append(
+                    f"Only a minor pixel change occurred ({diff['changed_px']} px, likely cursor/hover). "
+                    "Click likely missed the target link or button."
+                )
+            else:
+                warnings.append(
+                    "Screen viewport did not change after action; click may have missed or key had no effect."
+                )
         if state["same_action_streak"] >= 2:
             warnings.append(
                 f"REPETITION_GUARD: repeated similar action {state['same_action_streak']}x ({sig}). Change coordinates or navigation method."
             )
         if state["no_progress_streak"] >= 3:
             warnings.append(
-                f"NO_PROGRESS_GUARD: {state['no_progress_streak']} consecutive actions produced no viewport change. "
-                "Stop retrying blindly; inspect with_grid=True or use keyboard navigation."
+                f"NO_PROGRESS_GUARD: {state['no_progress_streak']} consecutive actions produced no meaningful viewport change. "
+                "Stop retrying blindly; use inspect_screen(zoom_top=True, detect_links=True) or keyboard navigation."
             )
 
         grid_path = None
@@ -1590,13 +1952,149 @@ class GuiClient:
             "screenshot_path": str(target),
             "grid_path": grid_path,
             "screen_changed": diff["screen_changed"],
+            "minor_change": diff.get("minor_change", False),
             "viewport_changed": diff["viewport_changed"],
+            "changed_px": diff.get("changed_px", 0),
             "changed_ratio": diff["changed_ratio"],
             "diff_bbox": diff["diff_bbox"],
             "no_progress_streak": state["no_progress_streak"],
             "same_action_streak": state["same_action_streak"],
             "warnings": warnings,
         }
+
+    def inspect_screen(
+        self,
+        *,
+        save_prefix: str = "gui",
+        grid_step: int = 80,
+        zoom_top: bool = True,
+        detect_links: bool = True,
+    ) -> dict:
+        """Capture screenshot, draw full grid, optional 2x zoomed top band, and detect blue links."""
+        raw_path = self.work_dir / f"{save_prefix}_latest.png"
+        size, sha = self._fetch_png(raw_path)
+        grid_path = self.work_dir / f"{save_prefix}_grid.png"
+        blue_links = detect_gui_links(raw_path) if detect_links else None
+        markers = None
+        if blue_links:
+            all_lk = (blue_links["header_links"][:10] + blue_links["table_links"][:10])
+            markers = [(lk["x"], lk["y"], f"L{i}") for i, lk in enumerate(all_lk)]
+        overlay_coord_grid(raw_path, grid_path, step=grid_step, markers=markers)
+
+        top_zoom_path = None
+        if zoom_top:
+            top_region = (0, 48, min(1280, size[0]), min(360, size[1]))
+            tz_path = self.work_dir / f"{save_prefix}_top_zoom.png"
+            overlay_coord_grid(raw_path, tz_path, step=40, region=top_region, scale=2.0, markers=markers)
+            top_zoom_path = str(tz_path)
+
+        state = self._load_state()
+        state["last_screenshot"] = str(raw_path)
+        self._save_state(state)
+
+        return {
+            "path": str(raw_path),
+            "grid_path": str(grid_path),
+            "top_zoom_path": top_zoom_path,
+            "size": size,
+            "sha256": sha,
+            "theme": blue_links["theme"] if blue_links else None,
+            "blue_links": blue_links,
+            "guard": self.guard_status(),
+        }
+
+    def open_pdf(
+        self,
+        x: int,
+        y: int,
+        *,
+        wait_after: float = 1.2,
+        scroll_pages: int = 1,
+        scroll_dy: int = 5,
+    ) -> dict:
+        """Click a PDF link, wait for Chromium PDF rendering, and capture page(s).
+
+        Detects immediately if the click missed or only caused a cursor/hover diff
+        so the LLM never burns 20 turns clicking the same wrong area.
+        """
+        p1_path = self.work_dir / "pdf_page_1.png"
+        click_res = self.act(
+            {"type": "click", "x": int(x), "y": int(y)},
+            wait_after=wait_after,
+            save_path=p1_path,
+            with_grid=True,
+        )
+        opened = bool(click_res["viewport_changed"] and click_res["changed_ratio"] >= 0.01)
+        pages = [str(p1_path)] if opened else []
+        warnings = list(click_res["warnings"])
+
+        if opened and scroll_pages >= 1:
+            for idx in range(2, scroll_pages + 2):
+                prev_path = Path(pages[-1])
+                next_path = self.work_dir / f"pdf_page_{idx}.png"
+                s_res = self.act(
+                    {"type": "scroll", "x": 640, "y": 400, "dy": scroll_dy},
+                    wait_after=0.6,
+                    save_path=next_path,
+                )
+                diff = compare_images(prev_path, next_path, min_changed_px=1200, min_changed_ratio=0.005)
+                if diff["viewport_changed"]:
+                    pages.append(str(next_path))
+                else:
+                    next_path.unlink(missing_ok=True)
+                    break
+
+        blue_links = None
+        if not opened:
+            warnings.append(
+                f"PDF did NOT open after clicking ({x}, {y}) (changed_ratio={click_res['changed_ratio']}). "
+                "Inspect blue_links / top_zoom_path and click the exact hyperlink center."
+            )
+            blue_links = detect_gui_links(p1_path)
+
+        return {
+            "opened_visually": opened,
+            "page_paths": pages,
+            "screenshot_path": str(p1_path),
+            "grid_path": click_res.get("grid_path"),
+            "changed_px": click_res.get("changed_px", 0),
+            "changed_ratio": click_res.get("changed_ratio", 0.0),
+            "warnings": warnings,
+            "blue_links": blue_links,
+        }
+
+    def close_pdf_tab(self, *, with_grid: bool = True) -> dict:
+        """Close the active PDF tab via Ctrl+W, falling back to Alt+Left if screen did not change."""
+        res = self.act({"type": "key", "keys": ["ctrl", "w"]}, wait_after=0.5, with_grid=with_grid)
+        method = "ctrl+w"
+        if not res["viewport_changed"]:
+            res = self.act({"type": "key", "keys": ["alt", "Left"]}, wait_after=0.5, with_grid=with_grid)
+            method = "alt+Left"
+        res["method"] = method
+        res["blue_links"] = detect_gui_links(res["screenshot_path"])
+        return res
+
+    def crop_voucher_regions(
+        self,
+        image_path: str | Path | None = None,
+        *,
+        regions: dict[str, tuple[float, float, float, float]] | None = None,
+        scale: float = 1.8,
+        prefix: str = "voucher",
+    ) -> dict[str, dict]:
+        """Crop and upscale voucher document & signature/seal areas for visual inspection."""
+        if image_path is None:
+            last = self._load_state().get("last_screenshot")
+            if not last:
+                raise RuntimeError("No screenshot captured yet; call screenshot() or inspect_screen() first.")
+            src = Path(last)
+        else:
+            src = Path(image_path)
+        boxes = regions or {
+            "document": (0.05, 0.12, 0.95, 0.95),
+            "signatures": (0.05, 0.55, 0.95, 0.95),
+        }
+        return crop_image_regions(src, boxes, self.work_dir, scale=scale, prefix=prefix)
 
     def mark_pdf_opened(self, evidence: str, *, pages_read: int = 1) -> dict:
         """Record verified evidence that the policy PDF was actually opened and read."""
@@ -1747,8 +2245,13 @@ def validate_d1_output(
                 errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}")
             changed = data.get("da_doi_gia_ban")
             kept = data.get("giu_gia_ban")
-            if not isinstance(changed, list) or not all(isinstance(x, str) and re.fullmatch(r"SP\d+", x) for x in changed):
-                errors.append("da_doi_gia_ban must be a list of store SKUs matching SP\\d+")
+            if not isinstance(changed, list) or not all(
+                isinstance(x, str)
+                and bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\d+", x))
+                and not x.upper().startswith("NCC")
+                for x in changed
+            ):
+                errors.append("da_doi_gia_ban must be a list of store SKUs (non-empty alphanumeric ending in digits, not NCC*)")
             if not isinstance(kept, list):
                 errors.append("giu_gia_ban must be a list of objects")
             else:
@@ -1757,8 +2260,12 @@ def validate_d1_output(
                     if not isinstance(item, dict) or set(item) != {"ma_hang", "ma_ly_do"}:
                         errors.append(f"giu_gia_ban[{idx}] must have exact keys ['ma_hang', 'ma_ly_do']")
                         continue
-                    if not isinstance(item["ma_hang"], str) or not re.fullmatch(r"SP\d+", item["ma_hang"]):
-                        errors.append(f"giu_gia_ban[{idx}].ma_hang must match SP\\d+")
+                    if (
+                        not isinstance(item["ma_hang"], str)
+                        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*\d+", item["ma_hang"])
+                        or item["ma_hang"].upper().startswith("NCC")
+                    ):
+                        errors.append(f"giu_gia_ban[{idx}].ma_hang must be a store SKU (not NCC*)")
                     if not _is_nonempty_str(item["ma_ly_do"]) or "|" in item["ma_ly_do"]:
                         errors.append(f"giu_gia_ban[{idx}].ma_ly_do must be a single non-empty code")
                     kept_skus.append(item["ma_hang"])
@@ -1891,13 +2398,15 @@ def validate_d1_output(
             approved = data.get("da_duyet")
             rejected = data.get("tu_choi")
             total = data.get("tong_tien_duyet")
-            if not isinstance(approved, list) or not all(isinstance(x, str) and re.fullmatch(r"PC-\d+", x) for x in approved):
-                errors.append("da_duyet must be a list of voucher codes matching PC-\\d+")
+            if not isinstance(approved, list) or not all(
+                isinstance(x, str) and re.fullmatch(r"[A-Za-z]{2,6}[-_]?\d+", x) for x in approved
+            ):
+                errors.append("da_duyet must be a list of voucher codes (e.g. PC-101)")
             if not isinstance(rejected, dict):
-                errors.append("tu_choi must be an object mapping PC-... to reason code")
+                errors.append("tu_choi must be an object mapping voucher code to reason code")
             else:
                 for code, reason in rejected.items():
-                    if not isinstance(code, str) or not re.fullmatch(r"PC-\d+", code):
+                    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z]{2,6}[-_]?\d+", code):
                         errors.append(f"Invalid voucher code in tu_choi: {code!r}")
                     if not _is_nonempty_str(reason) or "|" in reason:
                         errors.append(f"Invalid reason code for {code!r}: {reason!r} (must be single code without '|')")
@@ -1926,3 +2435,30 @@ def validate_d1_output(
         "warnings": warnings,
         "summary": summary,
     }
+
+
+# Optional re-export of Hybrid resolvers so callers may use either
+# `d1_tools.discover_web_task(...)` or `d1_resolvers.discover_web_task(...)`.
+try:
+    if __package__:
+        from .d1_resolvers import (  # noqa: F401
+            commit_and_verify_web_task,
+            discover_web_task,
+            fetch_purchase_orders,
+            format_discovery_summary,
+            resolve_delivery_notes,
+            resolve_price_updates,
+            resolve_stocktake,
+        )
+    else:
+        from d1_resolvers import (  # noqa: F401
+            commit_and_verify_web_task,
+            discover_web_task,
+            fetch_purchase_orders,
+            format_discovery_summary,
+            resolve_delivery_notes,
+            resolve_price_updates,
+            resolve_stocktake,
+        )
+except ImportError:
+    pass
