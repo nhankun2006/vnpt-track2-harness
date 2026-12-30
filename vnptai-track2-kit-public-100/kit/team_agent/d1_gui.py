@@ -1343,6 +1343,13 @@ def _detect_doc_red_ink(image_path):
             np.add.at(diff, (y_hi, x_hi), 1)
             solid_cover = diff.cumsum(axis=0).cumsum(axis=1)[:mh, :mw] > 0
             mask = mask & ~solid_cover
+    # Chromium subpixel fringes around black text are typically only one pixel wide.
+    # Require neighboring red pixels and suppress long straight frame edges.
+    mask[mask.sum(axis=1) > mw * .45, :] = False
+    mask[:, mask.sum(axis=0) > mh * .45] = False
+    padded = np.pad(mask, 1)
+    neighbors = sum(padded[y:y+mh, x:x+mw].astype(np.uint8) for y in range(3) for x in range(3))
+    mask &= neighbors >= 5
     red_ink_px = int(mask.sum())
     if red_ink_px >= 250:
         stamp_like = True
@@ -1471,6 +1478,179 @@ def _annotate_screen(
     return str(out_path), links_map
 
 
+def _table_rows(path):
+    """Find the repeating underlined voucher column and its seven cell boundaries."""
+    from PIL import Image
+    import numpy as np
+
+    with Image.open(path) as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    blue = (b > 120) & (b - r > 28) & (b - g > 36)
+    gray = rgb.mean(axis=2)
+    rows = []
+    for y in range(101, min(len(blue) - 7, 689)):
+        for m in re.finditer(rb"\x01{45,75}", blue[y, :450].tobytes()):
+            x, end = m.span()
+            if blue[y - 1:y + 2:2, x:end].mean() > .15:
+                continue
+            # Ignore input borders by looking for lines continuing beyond the cell.
+            band = gray[y-17:y+7]
+            separators = np.where((band < 232).sum(axis=0) >= 22)[0]
+            edges = []
+            for col in separators:
+                if col > end and (not edges or col - edges[-1] >= 40):
+                    edges.append(int(col))
+            if len(edges) < 6 or edges[0]-end > 45 or edges[4] < 620:
+                continue
+            rows.append((int((x+end)//2), y-5, edges))
+    return gray, blue, rows
+
+
+def _roster_panel(path, annotated, links):
+    """Keep navigation at original coordinates. Present each row once with an unambiguous ID."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    _, _, rows = _table_rows(path)
+    if len(rows) < 2:
+        return
+    with Image.open(path) as original, Image.open(annotated) as marked:
+        width, height = original.size
+        header = rows[0][1] - 12
+        footer = rows[-1][1] + 12
+        panel = Image.new("RGB", (width, header + 50*len(rows) + height-footer), "white")
+        panel.paste(marked.crop((0, 0, width, header)))
+        panel.paste(marked.crop((0, footer, width, height)), (0, header+50*len(rows)))
+        draw = ImageDraw.Draw(panel)
+        font = ImageFont.load_default(size=24)
+        for idx, (x, y, cols) in enumerate(rows, 1):
+            key = f"R{idx}"
+            links[key] = [x, y]
+            top = header + (idx-1)*50
+            draw.rectangle((0, top, 82, top+47), fill="#143d62")
+            draw.text((8, top+9), key, font=font, fill="white")
+            # Code, department, amount, status. No grid lines or labels across text.
+            for left, right, target in [(max(0, x-36), cols[0], 90),
+                                        (cols[0]+1, cols[1], 292),
+                                        (cols[2]+1, cols[3], 795),
+                                        (cols[4]+1, cols[5], 1050)]:
+                cell = original.crop((left, y-11, right, y+11))
+                panel.paste(cell.resize((cell.width*2, 44)), (target, top+2))
+            draw.line((83, top+48, width, top+48), fill="#aab8cb")
+        panel.save(annotated)
+
+
+def _status_ink(gray, row, offset=0):
+    _, y, edges = row
+    y += offset
+    return gray[y-7:y+7, edges[4]+5:edges[4]+46] < 155
+
+
+def _pager_links(blue, last):
+    """Small underlined page numbers below the final voucher, left to right."""
+    x, y, _ = last
+    links = []
+    for line in range(y+18, min(len(blue), 690)):
+        for m in re.finditer(rb"\x01{7,22}", blue[line, :x+300].tobytes()):
+            start, end = m.span()
+            if start < x-50 or blue[line-11:line-1, start:end].sum() < 12:
+                continue
+            if not blue[line+1, start:end].any():
+                x = (start + end) // 2
+                if not any(abs(x - prev[0]) < 6 for prev in links):
+                    links.append([x, line-5])
+    return links
+
+
+def scan_pending_pages(sample, point, *, work_dir, base_url=None, token_file=None):
+    """Compare status glyphs to a confirmed pending row. Never mutate a voucher here."""
+    import numpy as np
+
+    gray, _, rows = _table_rows(sample)
+    source = next((r for r in rows if abs(r[0]-point[0]) < 35 and abs(r[1]-point[1]) < 9), None)
+    if not source:
+        return {"complete": False}
+    status = _status_ink(gray, source)
+    if status.shape != (14, 41) or status.sum() < 12:
+        return {"complete": False}
+    # In compact select cells only a few ink pixels distinguish CD from DD.
+    # Use a tighter tolerance than with full status words and colored badges.
+    tolerance = .12 if source[2][5] - source[2][4] <= 72 else .38
+    # Compare the department separately: the same status may occur in other teams.
+    def dept(img, row, shift):
+        _, y, cols = row
+        return img[y-7+shift:y+7+shift, cols[0]+5:cols[0]+123] < 155
+
+    target = dept(gray, source, 0)
+    if target.sum() < 20:
+        return {"complete": False}
+    root = Path(work_dir)
+    gc = _make_gui_client(root, base_url=base_url, token_file=token_file)
+    path = root / "audit_start.png"
+    gc.screenshot(path, with_grid=False)
+    page, scanned = 0, 0
+    for turn in range(32):
+        gray, blue, rows = _table_rows(path)
+        if not rows:
+            return {"complete": False, "scanned": scanned}
+        scanned += len(rows)
+        for row in rows:
+            if any(np.count_nonzero(status ^ _status_ink(gray, row, dy)) < status.sum() * tolerance
+                   and np.count_nonzero(target ^ dept(gray, row, dy)) < target.sum() * .40
+                   for dy in (0, -1, 1, -2, 2)):
+                return {"complete": False, "pending": list(row[:2]), "scanned": scanned}
+        path = root / f"audit_scroll_{turn}.png"
+        result = gc.act({"type": "key", "keys": ["Page_Down"]}, wait_after=.32,
+                        save_path=path, with_grid=False)
+        if result["viewport_changed"]:
+            continue
+        links = _pager_links(blue, rows[-1])
+        if page >= len(links):
+            return {"complete": True, "pages": page+1, "scanned": scanned}
+        x, y = links[page]
+        path = root / f"audit_page_{page+2}.png"
+        result = gc.act({"type": "click", "x": x, "y": y}, wait_after=.35,
+                        save_path=path, with_grid=False)
+        if not result["viewport_changed"]:
+            return {"complete": False, "scanned": scanned}
+        page += 1
+    raise RuntimeError("Voucher pagination did not converge")
+
+
+def _return_link(path):
+    """Resolve a thin blue breadcrumb underline, not the whole breadcrumb text."""
+    from PIL import Image
+    import numpy as np
+
+    with Image.open(path) as im:
+        rgb = np.asarray(im.convert("RGB"), dtype=np.int16)
+    r, g, b = rgb.transpose(2, 0, 1)
+    blue = (b > 120) & (b - r > 28) & (b - g > 36)
+    points = []
+    for y in range(90, min(len(blue) - 1, 290)):
+        for line in re.finditer(rb"\x01{35,100}", blue[y].tobytes()):
+            x, end = line.span()
+            if x >= rgb.shape[1] // 2 or blue[y - 1:y + 2:2, x:end].mean() > .15:
+                continue
+            points.append([(x + end) // 2, y - 5])
+    return points[0] if len(points) == 1 else None
+
+
+def _unchanged_row(path, previous, point):
+    """Reuse the old click only if both the code and its neighboring cells are unchanged."""
+    from PIL import Image
+    import numpy as np
+
+    x, y = point
+    if y < 90 or y > 680:
+        return False
+    box = (max(0, x - 34), y - 9, min(1280, x + 420), y + 9)
+    with Image.open(previous) as old, Image.open(path) as new:
+        before = np.asarray(old.crop(box).convert("L")) < 170
+        after = np.asarray(new.crop(box).convert("L")) < 170
+    return bool(before[:, :60].sum() > 35 and np.array_equal(before, after))
+
+
 def prepare_gui_screen(
     actions=None,
     *,
@@ -1482,6 +1662,8 @@ def prepare_gui_screen(
     check_scroll=False,
     zoom_doc=False,
     compare_to=None,
+    row_reference=None,
+    read_selection=False,
     wait_after=0.3,
     max_links=30,
     work_dir="/tmp/d1_gui_v",
@@ -1526,6 +1708,8 @@ def prepare_gui_screen(
         dedupe_rows=dedupe_rows,
         max_links=max_links,
     )
+    if dedupe_rows and with_links:
+        _roster_panel(raw_path, ann_path, links_map)
     scrolled = False
     bottom_path = None
     bottom_annotated = None
@@ -1549,6 +1733,18 @@ def prepare_gui_screen(
             doc_source = bottom_raw
         else:
             bottom_raw.unlink(missing_ok=True)
+    selection = None
+    if read_selection:
+        from PIL import Image
+        controls = bottom_links or links_map
+        fields = [(x, y) for key, (x, y) in controls.items() if key.startswith("K") and 100 < y < 680]
+        if fields:
+            y = max(y for _, y in fields)
+            selection = str(root / f"{safe_label}_selection.png")
+            with Image.open(doc_source) as im:
+                # Exclude the legend below the selected status to avoid reading CD as the value.
+                box = im.crop((0, y-54, min(im.width, max(x for x, _ in fields)+200), y+17))
+                box.resize((box.width*2, box.height*2)).save(selection)
     doc_zoom = None
     doc_red_ink = None
     if zoom_doc:
@@ -1563,6 +1759,9 @@ def prepare_gui_screen(
     return {
         "path": str(raw_path),
         "annotated": ann_path,
+        "selection": selection,
+        "row_unchanged": bool(row_reference and _unchanged_row(raw_path, *row_reference)),
+        "return_link": _return_link(raw_path) if with_controls else None,
         "sha256": tools._file_sha256(raw_path),
         "viewport_changed": viewport_changed,
         "same_view": same_view,
