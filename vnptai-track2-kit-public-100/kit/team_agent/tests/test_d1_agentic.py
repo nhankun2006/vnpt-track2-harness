@@ -422,56 +422,169 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             thread.join(timeout=3)
 
     async def test_d1_gui_loop_uses_guidance_and_normal_agent_orchestration(self):
+        import re
+        import time
+        from team_agent.tests.test_d1_gui import ScreenshotDesktop
+
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_json = root / "answer.json"
+            work = root / "gui"
+            token = root / ".gui_token"
+            token.write_text("local-test-token")
+            desktop = ScreenshotDesktop(root)
+
+            class DesktopHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_GET(self):
+                    if self.path != "/v1/screenshot":
+                        self.send_error(404)
+                        return
+                    image = root / "wire.png"
+                    desktop.screenshot(image, with_grid=False)
+                    body = image.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):
+                    if self.path != "/v1/action":
+                        self.send_error(404)
+                        return
+                    action = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    try:
+                        desktop.dispatch(action)
+                    except (ValueError, IndexError) as exc:
+                        self.send_error(400, str(exc))
+                        return
+                    self.send_response(204)
+                    self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), DesktopHandler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
             runtime = TaskRuntime()
             runtime.root = tmp + "/rt"
             agent = TeamAgent(logs_dir=root / "logs")
             env = LocalTaskEnv()
             instruction = (
-                "Hãy xử lý tất cả phiếu chi của Phòng Kinh doanh đang chờ duyệt trên "
+                "Hãy xử lý tất cả phiếu chi của Funding đang chờ duyệt trên "
                 "http://gui.local:8000 (token ở /app/.gui_token), duyệt phiếu chi và ghi /app/output/answer.json."
             )
+            roster = dict(department="Funding", complete=True,
+                          columns=dict(code_box="C1", department_box="C2", pending_box="C3"),
+                          rows=[dict(code="PC-101", row_id="R1", list_index=0),
+                                dict(code="PC-202", row_id="R2", list_index=0)])
+            layout = dict(identity_box="F1", department_box="F2", amount_box="F3", pending_box="F4",
+                          submit_box="F5", reject_box="F6", reason_box="F7")
+            decisions = [dict(code="PC-101", amount=1200, decision="approve"),
+                         dict(code="PC-202", amount=2800, decision="reject", reason="MISSING_STAMP")]
+            readback = [dict(code="PC-101", status="approved", fields=dict(status_box="F4")),
+                        dict(code="PC-202", status="rejected", reason="MISSING_STAMP",
+                             fields=dict(status_box="F4", reason_box="F5"))]
+            address = f"http://127.0.0.1:{server.server_address[1]}"
+
+            def execute(cid, code):
+                prelude = (
+                    "import time, d1_gui as g, d1_tools as t\n"
+                    f"t.gui_client = lambda **kw: t.GuiClient({address!r}, token_file={str(token)!r}, **kw)\n"
+                    f"opts = {{'work_dir': {str(work)!r}}}\n"
+                    "started = time.monotonic(); cpu = time.process_time()\n"
+                )
+                suffix = "\nprint(f'GUI_PYTHON {time.monotonic()-started:.3f} CPU {time.process_time()-cpu:.3f}')"
+                return cid, "execute", {"code": prelude + code + suffix}
+
+            def image(cid, name):
+                return cid, "view_image", {"path": str(work / name)}
+
             replies = [
-                _tool_response("g1", [("c1", "update_plan", {
-                    "goal": "Review pending vouchers on GUI",
-                    "mini_goals": [{"outcome": "All reviewed", "done_when": "answer.json valid"}],
-                })]),
-                _tool_response("g2", [
-                    ("c2", "search_skill", {"name": "d1_duyet_phieu_chi_gui"}),
-                    ("c3", "execute", {"code": (
-                        "import d1_tools\n"
-                        f"d1_tools.write_json_checked({str(out_json)!r}, "
-                        "{'da_duyet':['PC-101'],'tu_choi':{'PC-102':'THIEU_CHU_KY'},'tong_tien_duyet':2500000})\n"
-                        f"print(d1_tools.validate_d1_output('d1.duyet-phieu-chi-gui', {str(out_json)!r}))\n"
-                    )}),
+                _tool_response("g1", [
+                    ("plan", "update_plan", {"goal": "Review vouchers", "mini_goals": [
+                        {"outcome": "Report", "done_when": "All target vouchers verified"}]}),
+                    ("skill", "search_skill", {"name": "d1_duyet_phieu_chi_gui"}),
+                    execute("discover", "print(g.discover_gui_task(**opts))"),
                 ]),
-                _final_response("g3", "Reviewed vouchers and validated answer.json."),
+                _tool_response("g2", [image("list", "list_and_policy.png")]),
+                _tool_response("g3", [execute("open", "print(g.discover_gui_task(policy_link='L1', scroll_pages=0, **opts))")]),
+                _tool_response("g4", [image("policy", "pdf_page_1.png")]),
+                _tool_response("g5", [execute("collect",
+                    "g.discover_gui_task(policy_evidence='MISSING_STAMP', pages_read=1, **opts)\n"
+                    f"print(g.collect_voucher_evidence({roster!r}, **opts))"
+                )]),
+                _tool_response("g6", [image("evidence", "details_01.png")]),
+                _tool_response("g7", [execute("commit",
+                    f"res = g.resolve_vouchers({decisions!r}, layout_fields={layout!r}, "
+                    "reason_codes=['MISSING_STAMP'], **opts)\n"
+                    "assert res['ok'], res\nprint(g.commit_and_verify_vouchers(**opts))"
+                )]),
+                _tool_response("g8", [image("results", "results_01.png")]),
+                _tool_response("g9", [execute("finalize",
+                    f"print(g.commit_and_verify_vouchers(readback={readback!r}, verify_only=True, "
+                    f"answer_path={str(out_json)!r}, **opts))"
+                )]),
+                _final_response("g10", "Verified voucher review."),
             ]
             create = AsyncMock(side_effect=replies)
             client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
-            conn = SimpleNamespace(api_key="secret", model_id="mock-model", resolved_base_url="https://example.com")
+            conn = SimpleNamespace(api_key="mock-secret", model_id="mock-model", resolved_base_url="https://example.com")
 
-            with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: conn)), \
-                 patch("team_agent.agent.AsyncOpenAI", return_value=client), \
-                 patch("team_agent.agent.TaskRuntime", return_value=runtime), \
-                 patch("team_agent.runtime.dependency_archive", return_value=None), \
-                 patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
-                 patch("team_agent.agent.ADVISOR_ENABLED", False):
-                await agent.setup(env)
-                await agent.run(instruction, env, AgentContext())
+            try:
+                with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: conn)), \
+                     patch("team_agent.agent.AsyncOpenAI", return_value=client), \
+                     patch("team_agent.agent.TaskRuntime", return_value=runtime), \
+                     patch("team_agent.runtime.dependency_archive", return_value=None), \
+                     patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
+                     patch("team_agent.agent.LLM_RPM", 15), \
+                     patch("team_agent.agent.ADVISOR_ENABLED", False):
+                    started = time.monotonic()
+                    await agent.setup(env)
+                    await agent.run(instruction, env, AgentContext())
+                    elapsed = time.monotonic() - started
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
 
-            sys_prompt = create.await_args_list[0].kwargs["messages"][0]["content"]
-            self.assertIn("[D1 Hybrid Strategy — d1.duyet-phieu-chi-gui", sys_prompt)
-            self.assertIn("/app/.gui_token", sys_prompt)
             traj = json.loads((root / "logs/trajectory.json").read_text(encoding="utf-8"))
             Trajectory.model_validate(traj)
             self.assertEqual(traj["steps"][0]["extra"]["oracle_family"], "d1.duyet-phieu-chi-gui")
-            self.assertLessEqual(len(traj["steps"]), 12)
+            calls = [call for step in traj["steps"] for call in step.get("tool_calls", [])]
+            observations = [result["content"] for step in traj["steps"]
+                            for result in step.get("observation", {}).get("results", [])]
+            logs = "\n".join(line for line in observations if not line.startswith("{"))
+            durations = re.findall(r"GUI_PYTHON (\d+\.\d+) CPU (\d+\.\d+)", logs)
+            self.assertTrue(out_json.exists(), logs)
+            self.assertEqual(json.loads(out_json.read_text()), {
+                "da_duyet": ["PC-101"], "tu_choi": {"PC-202": "MISSING_STAMP"}, "tong_tien_duyet": 1200,
+            })
+            self.assertEqual(desktop.status, ["Approved", "Rejected", "Pending"])
+            self.assertEqual(desktop.writes, ["PC-101", "PC-202"])
+            self.assertEqual(list(desktop.status).count("Pending"), 1)
+            final_state = json.loads((work / "voucher.json").read_text())
+            self.assertTrue(final_state["audit"]["pass"])
+            self.assertEqual(set(final_state["verified"]), {"PC-101", "PC-202"})
+            self.assertEqual(create.await_count, 10)
+            self.assertLessEqual(len(traj["steps"]), 10)
+            self.assertEqual(len(calls), 11)
+            self.assertEqual(sum(call["function_name"] == "view_image" for call in calls), 4)
+            self.assertEqual(len(durations), 5)
+            self.assertLessEqual(len(desktop.actions), 17)
+            self.assertLess(sum(float(t[0]) for t in durations), 60)
+            request = create.await_args_list[-1].kwargs["messages"]
+            self.assertTrue(any(isinstance(message.get("content"), list)
+                                and any(item.get("type") == "image_url" for item in message["content"])
+                                for message in request))
+            print(f"GUI mock: {create.await_count} model turns, {len(traj['steps'])} trajectory steps, "
+                  f"{len(calls)} tool calls, 4 image calls, {len(desktop.actions)} GUI actions, "
+                  f"{sum(float(t[0]) for t in durations):.3f}s resolver wall, "
+                  f"{sum(float(t[1]) for t in durations):.3f}s CPU, {elapsed:.3f}s local end-to-end")
 
-    async def test_d1_hybrid_step_budget_web_pdf_web_png_and_gui(self):
-        """Verify end-to-end Hybrid step counts: Web PDF 4 steps, Web PNG 5 steps, GUI <= 12 steps."""
+    async def test_d1_hybrid_step_budget_web_pdf_and_png(self):
+        """Verify end-to-end Hybrid step counts for Web PDF and Web PNG."""
         from PIL import Image
         import io
         from urllib.parse import parse_qs, urlsplit

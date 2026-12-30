@@ -2242,16 +2242,16 @@ def read_table_records(path: str | Path, *, sheet: str | None = None, delimiter:
     return records
 
 
-def voucher_report(approved_amounts: dict, rejected: dict, *, target_codes=None) -> dict:
+def voucher_report(approved_amounts: dict, rejected: dict, *, target_codes=None, audited_empty=False) -> dict:
     """Build a report from visually confirmed voucher codes, amounts and rejection decisions."""
     actual = set(approved_amounts) | set(rejected)
-    if not actual or (target_codes is not None and actual != set(target_codes)):
+    if (not actual and not (audited_empty and target_codes is not None)) or (target_codes is not None and actual != set(target_codes)):
         raise ValueError("Verified vouchers must cover the entire non-empty target roster")
     amounts = [parse_vnd_int(v) for v in approved_amounts.values()]
     if any(v < 0 for v in amounts):
         raise ValueError("Check negative approved amounts against the voucher images")
     report = {"da_duyet": sorted(approved_amounts), "tu_choi": rejected, "tong_tien_duyet": sum(amounts)}
-    check = validate_d1_answer("d1.duyet-phieu-chi-gui", report)
+    check = validate_d1_answer("d1.duyet-phieu-chi-gui", report, audited_empty=audited_empty)
     if not check["valid"]:
         raise ValueError(check["errors"])
     return report
@@ -2264,6 +2264,7 @@ def validate_d1_output(
     instruction: str = "",
     files_dir: str | Path | None = None,
     before_hashes: dict[str, str] | None = None,
+    audited_empty: bool = False,
 ) -> dict:
     """Validate D1 ``answer.json`` schema, types and optional ``/app/files`` integrity."""
     try:
@@ -2271,7 +2272,8 @@ def validate_d1_output(
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return {"valid": False, "errors": [f"Cannot read answer file {answer_path}: {exc}"],
                 "warnings": [], "summary": {}}
-    return validate_d1_answer(family, data, instruction=instruction, files_dir=files_dir, before_hashes=before_hashes)
+    return validate_d1_answer(family, data, instruction=instruction, files_dir=files_dir,
+                              before_hashes=before_hashes, audited_empty=audited_empty)
 
 
 def _original_instruction() -> str:
@@ -2299,7 +2301,7 @@ def answer_keys(family: str, instruction: str = "") -> list[str]:
 
 
 def validate_d1_answer(family: str, data: object, *, instruction: str = "",
-                       files_dir=None, before_hashes=None) -> dict:
+                       files_dir=None, before_hashes=None, audited_empty=False) -> dict:
     """Same checks before mutation and after file readback."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -2480,7 +2482,7 @@ def validate_d1_answer(family: str, data: object, *, instruction: str = "",
                         errors.append(f"Invalid reason code for {code!r}: {reason!r} (must be single code without '|')")
             if isinstance(approved, list) and all(isinstance(x, str) for x in approved) and isinstance(rejected, dict):
                 overlap = sorted(set(approved) & set(rejected))
-                if not approved and not rejected:
+                if not approved and not rejected and not audited_empty:
                     errors.append("Voucher report must cover a non-empty target roster")
                 if not approved and total != 0:
                     errors.append("tong_tien_duyet must be zero when no vouchers were approved")

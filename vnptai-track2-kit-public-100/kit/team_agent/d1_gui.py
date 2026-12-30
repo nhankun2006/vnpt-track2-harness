@@ -7,11 +7,13 @@ import fcntl
 import json
 from pathlib import Path
 import re
+from time import monotonic
 
 if __package__:
-    from . import d1_tools as tools
+    from . import d1_tools as tools, d1_visual as visual
 else:
     import d1_tools as tools
+    import d1_visual as visual
 
 
 FAMILY = "d1.duyet-phieu-chi-gui"
@@ -75,7 +77,8 @@ def discover_gui_task(*, policy_link=None, policy_evidence=None, pages_read=None
         state = dict(target={"department": _target_department(tools._original_instruction() or instruction),
                              "rows": {}},
                      pending=[], inspected={}, decided={}, committed={}, verified={},
-                     pages=[], policy_read=False, list_screens=[], inflight=None)
+                     pages=[], policy_read=False, list_screens=[], list_layouts=[], inflight=None,
+                     audit=None, amount_evidence={})
     if policy_evidence is not None and not state["policy_read"]:
         if not state["pages"] or pages_read != len(state["pages"]):
             raise ValueError("Read and confirm every saved policy page before returning")
@@ -87,6 +90,14 @@ def discover_gui_task(*, policy_link=None, policy_evidence=None, pages_read=None
         _save(work_dir, state)
     if policy_link is not None and not state["policy_read"]:
         if not state["pages"]:
+            if isinstance(policy_link, str):
+                saved = state.get("policy_links", {}).get(policy_link)
+                if not saved:
+                    raise ValueError("Select a policy link candidate from the latest list screenshot")
+                live = _capture(gc, work_dir, "policy_live")["path"]
+                box = saved["box"]
+                policy_link = (_box_center(box) if (visual.crop(live, box) == visual.crop(saved["screen"], box)).all()
+                               else _control_on_screen(live, saved["screen"], box, identity=True))
             result = gc.open_pdf(*policy_link, scroll_pages=scroll_pages)
             state["pages"] = result["page_paths"]
             _save(work_dir, state)
@@ -110,63 +121,49 @@ def discover_gui_task(*, policy_link=None, policy_evidence=None, pages_read=None
         _back(gc, list_navigation)
     idx = len(state["list_screens"])
     shot = _capture(gc, work_dir, f"list_{idx}")
+    layout = _layout(work_dir, shot["path"], f"list_{idx}", listing=True)
     if state["policy_read"]:
         state["list_screens"].append(shot["path"])
+        state.setdefault("list_layouts", []).append(layout["candidates"])
+    else:
+        links = _links(shot["path"])
+        state["policy_links"] = {f"L{i}": {"screen": shot["path"], "box": box}
+                                 for i, box in enumerate(links, 1)}
+        if links:
+            layout["marked"] = visual.annotate(layout["marked"], work_dir / "list_and_policy.png",
+                                                {key: data["box"] for key, data in state["policy_links"].items()})
     _save(work_dir, state)
     return {"screen": shot["path"], "grid": shot["grid_path"], "list_index": idx,
+            "marked": layout["marked"], "policy_links": list(state.get("policy_links", {})),
             "department": state["target"]["department"]}
 
 
-def _crop_box(path, box):
-    from PIL import Image
-
-    with Image.open(path) as im:
-        if (not isinstance(box, list) or len(box) != 4 or any(type(n) is not int for n in box)
-                or not 0 <= box[0] < box[2] <= im.width or not 0 <= box[1] < box[3] <= im.height):
-            raise ValueError(f"Invalid screenshot box {box}")
-        return im.convert("L").crop(box)
+def _find_text(path, sample, box, *, roi=None, approximate=False):
+    return visual.find(path, sample, box, roi=roi, approximate=approximate)
 
 
-def _text_mask(im, *, light=False):
-    import numpy as np
-
-    gray = np.asarray(im, dtype=np.uint8)
-    return gray > 195 if light else gray < 170
+def _same_text(path, sample, box, dx, dy, *, minimum=0.83):
+    return max(visual.similarity(path, sample, box, dx + x, dy + y)
+               for x, y in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1))) >= minimum
 
 
-def _find_text(path, sample, box, *, x_range=None):
-    """Find a unique, exact glyph mask from a screenshot, allowing row reordering."""
-    import numpy as np
-    from PIL import Image
-
-    crop = _crop_box(sample, box)
-    light = _text_mask(crop).mean() > 0.55
-    template = _text_mask(crop, light=light)
-    height, width = template.shape
-    ys, xs = np.nonzero(template)
-    if len(ys) < 12 or width < 5 or height < 5:
-        raise ValueError(f"Text box {box} does not contain a usable visual anchor")
-    with Image.open(path) as im:
-        screen = _text_mask(im.convert("L"), light=light)
-    low, high = (0, screen.shape[1]) if x_range is None else x_range
-    low, high = max(0, low), min(screen.shape[1], high)
-    if high - low < width or screen.shape[0] < height:
-        return None
-    candidates = np.ones((screen.shape[0] - height + 1, high - low - width + 1), dtype=bool)
-    for idx in np.linspace(0, len(ys) - 1, min(24, len(ys)), dtype=int):
-        y, x = int(ys[idx]), int(xs[idx])
-        candidates &= screen[y:y + candidates.shape[0], low + x:low + x + candidates.shape[1]]
-    positions = [(int(x) + low, int(y)) for y, x in zip(*np.nonzero(candidates))
-                 if np.array_equal(screen[y:y + height, x + low:x + low + width], template)]
-    return positions[0] if len(positions) == 1 else None
+def _links(path):
+    detected = tools.detect_gui_links(path)
+    h, w = visual.pixels(path).shape
+    return [[max(0, x - 2), max(0, y - 2), min(w, right + 3), min(h, bottom + 3)]
+            for link in detected["header_links"] + detected["table_links"]
+            for x, y, right, bottom in [link["bbox"]]]
 
 
-def _same_text(path, sample, box, dx, dy):
-    shift = [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy]
-    try:
-        return (_text_mask(_crop_box(sample, box)) == _text_mask(_crop_box(path, shift))).all()
-    except ValueError:
-        return False
+def _layout(root, path, label, *, listing=False):
+    links = [] if listing else _links(path)
+    layout = visual.detect_layout(path, listing=listing, links=links)
+    marked = visual.annotate(path, root / f"{label}_candidates.png", layout, listing=listing)
+    return {"candidates": layout, "marked": marked}
+
+
+def _select(mapping, layout):
+    return {key: layout[value] if isinstance(value, str) else value for key, value in mapping.items()}
 
 
 def _read_actions(actions, *, name):
@@ -186,32 +183,44 @@ def _roster(state, roster):
                           tools._norm_key(department) != tools._norm_key(state["target"]["department"])):
         raise ValueError("Roster department disagrees with the original task")
     rows = roster["rows"]
-    if roster.get("complete") is not True or not rows:
+    if roster.get("complete") is not True:
         raise ValueError("Inspect every list page and supply all visible pending target vouchers")
     page_counts = roster.get("page_counts")
     actual_counts = Counter(row["list_index"] for row in rows)
-    if (not isinstance(page_counts, list) or len(page_counts) != len(state["list_screens"])
-            or any(type(n) is not int or n < 0 or actual_counts[i] != n for i, n in enumerate(page_counts))):
-        raise ValueError("Read target pending counts from each captured page before annotating individual rows")
+    if page_counts is not None and (
+        not isinstance(page_counts, list) or len(page_counts) != len(state["list_screens"])
+        or any(type(n) is not int or n < 0 or actual_counts[i] != n for i, n in enumerate(page_counts))
+    ):
+        raise ValueError("Roster counts and annotations disagree")
     codes = [row["code"] for row in rows]
     if any(not _CODE.fullmatch(code) for code in codes) or len({c.casefold() for c in codes}) != len(codes):
         raise ValueError("Roster has invalid or duplicate voucher codes")
     target = {}
-    for row in rows:
+    for entry in rows:
+        row = dict(entry)
         code = row["code"]
-        if row["status"] != "pending" or tools._norm_key(row["department"]) != tools._norm_key(department):
+        if row.get("status", "pending") != "pending" or tools._norm_key(row.get("department", department)) != tools._norm_key(department):
             raise ValueError(f"{code} is outside the target pending department")
         index = row["list_index"]
         if type(index) is not int or not 0 <= index < len(state["list_screens"]):
             raise ValueError(f"{code}: invalid list screenshot index")
         sample = state["list_screens"][index]
+        if "row_id" in row:
+            layout = state["list_layouts"][index][row["row_id"]]
+            row = {**row, **_select({**roster.get("columns", {}), **row.get("columns", {})}, layout)}
         for key in ("code_box", "department_box", "pending_box"):
-            if _text_mask(_crop_box(sample, row[key])).sum() < 12:
-                raise ValueError(f"{code}: {key} must cover visible text")
+            visual.template(sample, row[key])
+        reference = next(iter(state["target"]["rows"].values()), None) or next(iter(target.values()), None)
+        if reference:
+            for key in ("department_box", "pending_box"):
+                x, y, right, bottom = row[key]
+                if not visual.find(sample, reference["sample"], reference[key],
+                                   roi=(x - 6, y - 6, right + 6, bottom + 6),
+                                   expand=False, approximate=True):
+                    raise ValueError(f"{code}: {key} does not match the learned pending target row")
         link_box = row.get("link_box", row["code_box"])
-        if _text_mask(_crop_box(sample, link_box)).sum() < 12:
-            raise ValueError(f"{code}: mark the visible detail link text")
-        center = row["click"]
+        visual.template(sample, link_box)
+        row["click"] = center = row.get("click", [(link_box[0] + link_box[2]) // 2, (link_box[1] + link_box[3]) // 2])
         if (len(center) != 2 or any(type(n) is not int for n in center)
                 or not link_box[0] <= center[0] < link_box[2] or not link_box[1] <= center[1] < link_box[3]):
             raise ValueError(f"{code}: click must be inside the annotated detail link")
@@ -228,7 +237,8 @@ def _roster(state, roster):
 
 def _locate_row(path, row, *, require_pending=True):
     box = row["code_box"]
-    pos = _find_text(path, row["sample"], box, x_range=(box[0] - 8, box[2] + 8))
+    height, _ = visual.pixels(path).shape
+    pos = _find_text(path, row["sample"], box, roi=(box[0] - 32, 0, box[2] + 32, height))
     if pos is None:
         return None
     dx, dy = pos[0] - box[0], pos[1] - box[1]
@@ -242,10 +252,10 @@ def _locate_row(path, row, *, require_pending=True):
     return [x + dx, y + dy]
 
 
-def _locate(gc, path, row, navigation):
+def _locate(gc, path, row, navigation, deadline):
     point = _locate_row(path, row)
     for action in navigation:
-        if point is not None:
+        if point is not None or monotonic() >= deadline:
             break
         path = gc.act(action, wait_after=0.18, with_grid=True)["screenshot_path"]
         point = _locate_row(path, row)
@@ -259,6 +269,7 @@ def _sheets(root, paths, name):
 
 @_session
 def collect_voucher_evidence(roster=None, *, back_actions=None, seek_actions=None, regions=None,
+                             audit_actions=None,
                              work_dir=DEFAULT_WORK_DIR):
     """Lock the annotated pending roster, open target rows, and batch the evidence screenshots."""
     state = _load(work_dir)
@@ -267,25 +278,54 @@ def collect_voucher_evidence(roster=None, *, back_actions=None, seek_actions=Non
     if not state["policy_read"]:
         raise ValueError("Confirm policy with discover_gui_task before collecting evidence")
     if roster is not None:
-        target = _roster(state, roster)
-        if state["target"]["rows"] and state["target"] != target:
-            raise ValueError("Cannot change the locked target roster")
-        state["target"] = target
-        state["pending"] = [code for code in target["rows"] if code not in state["verified"]]
-    if not state["target"]["rows"]:
+        if roster.get("audit_id") is not None:
+            audit = state.get("audit")
+            if not audit or audit["id"] != roster["audit_id"] or not audit["found"] or state["inflight"]:
+                raise ValueError("Adding vouchers requires fresh audit evidence of pending targets")
+            source = {**state, "list_screens": [page["screen"] for page in audit["pages"]],
+                      "list_layouts": [page["candidates"] for page in audit["pages"]]}
+            additional = _roster(source, roster)
+            known = state["target"]["rows"]
+            if not additional["rows"] or {c.casefold() for c in known} & {
+                c.casefold() for c in additional["rows"]
+            }:
+                raise ValueError("Audit recovery can only add new vouchers; check any known pending voucher separately")
+            known.update(additional["rows"])
+            state["audit"] = None
+        else:
+            target = _roster(state, roster)
+            if state["target"]["rows"] and state["target"] != target:
+                raise ValueError("Cannot change the locked target roster")
+            state["target"] = target
+        state["pending"] = [code for code in state["target"]["rows"] if code not in state["verified"]]
+    if roster is None and not state.get("roster_registered"):
         raise ValueError("Provide a complete screenshot-annotated roster")
+    if roster is not None:
+        state["roster_registered"] = True
     # Browser back is the default. These are read-only keys, with no fixed coordinates.
     if back_actions is not None or "back" not in state:
         state["back"] = _read_actions(back_actions or [{"type": "key", "keys": ["alt", "Left"]}], name="back_actions")
     if seek_actions is not None or "seek" not in state:
         state["seek"] = _read_actions(seek_actions or [], name="seek_actions")
+        if len(state["seek"]) > 8:
+            raise ValueError("Use at most eight seeking keys per voucher")
+    if audit_actions is not None:
+        state["audit_actions"] = _read_actions(audit_actions, name="audit_actions")
+        for action in state["audit_actions"]:
+            if tools.normalize_gui_key(action["keys"]) not in (["Home"], ["End"], ["Page_Up"], ["Page_Down"]):
+                raise ValueError("Audit batch navigation only accepts list scrolling keys")
+        if len(state["audit_actions"]) > 12:
+            raise ValueError("Use at most 12 audit navigation actions per pass")
     _save(work_dir, state)
     screen = _capture(gc, work_dir, "collect_current")
     path = screen["path"]
+    deadline = monotonic() + 30
     for code, row in state["target"]["rows"].items():
         if code in state["inspected"]:
             continue
-        path, point = _locate(gc, path, row, state["seek"])
+        if monotonic() >= deadline:
+            return {"resume_collection": True, "inspected": list(state["inspected"])}
+        path, point = _locate(gc, path, row, state["seek"], deadline)
         if point is None:
             return {"missing_row": code, "screen": path, "inspected": list(state["inspected"])}
         detail = gc.act(_click(point), wait_after=0.24, with_grid=True, save_path=work_dir / f"{code}_detail.png")
@@ -295,60 +335,163 @@ def collect_voucher_evidence(roster=None, *, back_actions=None, seek_actions=Non
             "amount": (0.04, 0.10, 0.96, 0.52),
             "signatures_and_seal": (0.04, 0.44, 0.96, 0.96),
         }, prefix=code, scale=1.35)
+        layout = _layout(work_dir, detail["screenshot_path"], code)
         path = _back(gc, state["back"])["screenshot_path"]
         state["inspected"][code] = {"screen": detail["screenshot_path"], "grid": detail["grid_path"],
-                                     "crops": {name: item["path"] for name, item in crops.items()}}
+                                     **layout, "crops": {name: item["path"] for name, item in crops.items()}}
         _save(work_dir, state)
-    evidence = list(state["inspected"].values())
-    return {"contact_sheets": _sheets(work_dir, [item["grid"] for item in evidence], "details"),
-            "crops": {code: item["crops"] for code, item in state["inspected"].items()}}
+    evidence = {code: item for code, item in state["inspected"].items() if code not in state["committed"]}
+    return {"contact_sheets": _sheets(work_dir, [item["marked"] for item in evidence.values()], "details"),
+            "crops": {code: item["crops"] for code, item in evidence.items()}}
 
 
-def _control_on_screen(path, sample, box):
-    # Require a unique read-only visual match, using the label rather than the button fill.
-    pos = _find_text(path, sample, box)
+def _control_on_screen(path, sample, box, *, identity=False):
+    # Match the label rather than the fill and prefer its learned location.
+    if path == sample and not identity:
+        visual.template(path, box)
+        return _box_center(box)
+    roi = None if identity else (box[0] - 32, box[1] - 32, box[2] + 32, box[3] + 32)
+    pos = _find_text(path, sample, box, roi=roi, approximate=not identity)
     if pos is None:
         raise ValueError(f"Control or identity anchor missing or ambiguous: {box}")
     return pos[0] + (box[2] - box[0]) // 2, pos[1] + (box[3] - box[1]) // 2
 
 
+def _amount_challenge(root, state, phase, code, path, box, readings):
+    import hashlib
+
+    pixels = visual.crop(path, box)
+    digest = hashlib.sha256(code.encode() + pixels.tobytes()).hexdigest()[:16]
+    key = f"{phase}-{digest}"
+    entry = state.setdefault("amount_evidence", {}).get(key)
+    if entry is None:
+        output = visual.amount_crop(path, box, root / f"{key}.png")
+        entry = {"image": output, "code": code, "phase": phase, "box": box}
+        state["amount_evidence"][key] = entry
+        return None, (key, output)
+    if key not in readings:
+        return None, (key, entry["image"])
+    if entry["code"] != code or entry["box"] != box:
+        raise ValueError("Amount evidence must correspond to the requested voucher and crop")
+    return tools.parse_vnd_int(readings[key]), None
+
+
+def _amount_requests(root, requests):
+    return {"amount_ids": [key for key, _ in requests],
+            "amount_sheets": _sheets(root, [image for _, image in requests], "amounts")}
+
+
+def _view_box(path, sample, box, *, identity=False):
+    if path == sample:
+        return box
+    # Prefer the same field when multiple labels show the same amount or department.
+    roi = (box[0] - 24, box[1] - 24, box[2] + 24, box[3] + 24)
+    pos = visual.find(path, sample, box, roi=roi, approximate=not identity)
+    if pos is None:
+        raise ValueError(f"Could not locate the {'identity' if identity else 'field'} in the fresh screenshot")
+    return [*pos, pos[0] + box[2] - box[0], pos[1] + box[3] - box[1]]
+
+
+def _same_amount_image(path, box, sample, prior_box):
+    before, _ = visual.ink(visual.crop(sample, prior_box))
+    after, _ = visual.ink(visual.crop(path, box))
+    return before.shape == after.shape and (before == after).all()
+
+
+def verify_voucher_amount(path, box):
+    """Read the amount from a raw screenshot crop, or return None if visually uncertain."""
+    return visual.read_amount(path, box, tools.parse_vnd_int)
+
+
+def _confirm_shared_layout(item, shared, reference, decision):
+    """Reuse shared candidate IDs only when their geometry agrees across details."""
+    anchor = item["identity_box"]
+    manual = set(item.get("fields", {}))
+    for key in shared.keys() - manual:
+        if key not in item or not isinstance(shared[key], str):
+            continue
+        box = item[key]
+        label = f"{decision}:{key}" if key == "submit_box" else key
+        cache_key = f"{label}:{shared[key]}"
+        relative = [box[0] - anchor[0], box[1] - anchor[1]]
+        previous = reference.setdefault(cache_key, relative)
+        if abs(relative[0] - previous[0]) > 26 or abs(relative[1] - previous[1]) > 12:
+            raise ValueError(f"{item['code']}: layout moved for {key}; choose its current candidate ID")
+
+
 @_session
-def resolve_vouchers(decisions, *, reason_codes, work_dir=DEFAULT_WORK_DIR):
-    """Validate the visual decision for each target before allowing any GUI writes."""
+def resolve_vouchers(decisions, *, reason_codes, layout_fields=None, amount_readings=None,
+                     work_dir=DEFAULT_WORK_DIR):
+    """Check decisions and independently read amounts before allowing desktop writes."""
     state = _load(work_dir)
     roster = state["target"]["rows"]
-    if (not roster or set(roster) != set(state["inspected"]) or not isinstance(decisions, list)
-            or not all(isinstance(d, dict) for d in decisions) or Counter(d.get("code") for d in decisions) != Counter(roster.keys())):
-        raise ValueError("Decisions must cover every inspected target voucher once")
+    expected = set(roster) - set(state["committed"])
+    if (not state.get("roster_registered") or set(roster) != set(state["inspected"])
+            or not isinstance(decisions, list) or not all(isinstance(d, dict) for d in decisions)
+            or Counter(d.get("code") for d in decisions) != Counter(expected)):
+        raise ValueError("Decisions must cover every inspected, uncommitted target voucher once")
     if not isinstance(reason_codes, (list, tuple)) or any(
         not isinstance(code, str) or not _REASON.fullmatch(code) for code in reason_codes
     ):
         raise ValueError("Supply single rejection codes read from the policy")
-    plan = {}
-    for item in decisions:
-        code = item["code"]
-        amount = tools.parse_vnd_int(item["amount"])
-        decision = item["decision"]
+    plan = {code: state["decided"][code] for code in state["committed"]}
+    requests = []
+    layout_fields = layout_fields or {}
+    reference = dict(state.get("confirmed_layout", {}))
+    for entry in decisions:
+        code = entry["code"]
+        inspected = state["inspected"][code]
+        decision = entry["decision"]
+        shared = {key: val for key, val in layout_fields.items()
+                  if key != "reject_box" and (decision == "reject" or key != "reason_box")}
+        if decision == "reject" and "reject_box" in layout_fields:
+            shared["submit_box"] = layout_fields["reject_box"]
+        try:
+            item = {**_select({**shared, **entry.get("fields", {})}, inspected["candidates"]), **entry}
+        except KeyError as exc:
+            raise ValueError(f"{code}: candidate IDs changed, select fields on its current contact sheet") from exc
+        amount = tools.parse_vnd_int(item["amount"]) if "amount" in item else None
         reason = item.get("reason", "")
-        if (tools._norm_key(item["department"]) != tools._norm_key(state["target"]["department"])
-                or item.get("status") != "pending" or amount <= 0 or decision not in ("approve", "reject")
+        dept = state["target"]["department"]
+        if (tools._norm_key(item.get("department", dept)) != tools._norm_key(dept)
+                or item.get("status", "pending") != "pending" or decision not in ("approve", "reject")
                 or (decision == "reject" and reason not in reason_codes) or (decision == "approve" and reason)):
-            raise ValueError(f"{code}: check department, pending status, amount, decision and policy reason")
-        sample = state["inspected"][code]["screen"]
+            raise ValueError(f"{code}: check department, pending status, decision and policy reason")
+        sample = inspected["screen"]
         for key in ("identity_box", "department_box", "pending_box", "amount_box", "submit_box"):
-            _control_on_screen(sample, sample, item[key])
+            if key not in item:
+                raise ValueError(f"{code}: select {key} from candidate IDs or provide its box")
+            _control_on_screen(sample, sample, item[key], identity=key == "identity_box")
+        if len({tuple(item[key]) for key in ("identity_box", "department_box", "pending_box",
+                                             "amount_box", "submit_box")}) != 5:
+            raise ValueError(f"{code}: identify separate fields on the detail screenshot")
+        _confirm_shared_layout(item, {k: v for k, v in shared.items() if k not in entry}, reference, decision)
         if decision == "reject":
             _control_on_screen(sample, sample, item["reason_box"])
             if "reason_offset" in item and (not isinstance(item["reason_offset"], list)
                     or len(item["reason_offset"]) != 2 or any(type(n) is not int for n in item["reason_offset"])):
                 raise ValueError(f"{code}: reason_offset must be [dx,dy] from the label to the input")
-        plan[code] = {**item, "amount": amount, "reason": reason}
-    if (state["inflight"] or state["committed"]) and state["decided"] != plan:
-        raise ValueError("Decision plan is locked after a write attempt")
+        actual = verify_voucher_amount(sample, item["amount_box"])
+        source = "digit_templates"
+        if actual is None:
+            source = "blind_crop"
+            actual, request = _amount_challenge(work_dir, state, "before", code, sample, item["amount_box"],
+                                                amount_readings or {})
+            if request:
+                requests.append(request)
+                continue
+        if actual <= 0 or (amount is not None and amount != actual):
+            raise ValueError(f"{code}: decision amount disagrees with independent screenshot evidence")
+        plan[code] = {**item, "amount": actual, "amount_source": source, "reason": reason}
+    if requests:
+        _save(work_dir, state)
+        return _amount_requests(work_dir, requests)
+    if state["inflight"] and state["decided"] != plan:
+        raise ValueError("Decision plan is locked during an unresolved write")
     state["decided"] = plan
+    state["confirmed_layout"] = reference
     _save(work_dir, state)
     return {"ok": True, "decided": len(plan)}
-
 
 def _record_result(result, root, state, code):
     import shutil
@@ -358,6 +501,8 @@ def _record_result(result, root, state, code):
     shutil.copyfile(source, path)
     tools.overlay_coord_grid(path, path.with_name(f"{code}_result_grid.png"))
     state["committed"][code] = str(path)
+    state.setdefault("result_layouts", {})[code] = _layout(root, path, f"{code}_result")
+    state["audit"] = None
     state["inflight"] = None
     _save(root, state)
 
@@ -365,8 +510,20 @@ def _record_result(result, root, state, code):
 def _submit(gc, root, state, code, path):
     decision = state["decided"][code]
     sample = state["inspected"][code]["screen"]
-    for key in ("identity_box", "department_box", "pending_box", "amount_box"):
-        _control_on_screen(path, sample, decision[key])
+    identity = _view_box(path, sample, decision["identity_box"], identity=True)
+    shift_x = identity[0] - decision["identity_box"][0]
+    shift_y = identity[1] - decision["identity_box"][1]
+    for key in ("department_box", "pending_box"):
+        if not _same_text(path, sample, decision[key], shift_x, shift_y):
+            raise ValueError(f"{code}: live {key} does not match the inspected voucher")
+    try:
+        amount_box = _view_box(path, sample, decision["amount_box"])
+    except ValueError as exc:
+        raise ValueError(f"{code}: amount anchor changed on the live voucher") from exc
+    actual_amount = verify_voucher_amount(path, amount_box)
+    if actual_amount != decision["amount"] and (actual_amount is not None
+            or not _same_amount_image(path, amount_box, sample, decision["amount_box"])):
+        raise ValueError(f"{code}: live amount differs from verified evidence")
     point = _control_on_screen(path, sample, decision["submit_box"])
     actions = []
     if decision["decision"] == "reject":
@@ -375,6 +532,7 @@ def _submit(gc, root, state, code, path):
         actions.extend([_click((x + dx, y + dy)), {"type": "type", "text": decision["reason"]}])
     # Persist before the first potentially mutating click. A timeout is an ambiguous write.
     state["inflight"] = code
+    state["audit"] = None
     _save(root, state)
     result = gc.act([*actions, _click(point)], with_grid=True, wait_after=0.28)
     if not result["viewport_changed"]:
@@ -382,51 +540,249 @@ def _submit(gc, root, state, code, path):
     return result
 
 
-def _apply_readback(root, state, readback):
+def _apply_readback(root, state, readback, amount_readings=None):
     if not isinstance(readback, list) or not all(isinstance(item, dict) for item in readback):
         raise ValueError("Readback must be a list of visible voucher results")
-    evidence = {}
-    for item in readback:
-        code = item["code"]
-        if code in evidence or code not in state["committed"]:
+    evidence, seen, requests = {}, set(), []
+    for entry in readback:
+        code = entry["code"]
+        if code in seen or code not in state["committed"]:
             raise ValueError(f"Unexpected or duplicate readback for {code}")
+        seen.add(code)
         decision = state["decided"][code]
         expected_status = "approved" if decision["decision"] == "approve" else "rejected"
-        if (item.get("status") != expected_status or item.get("reason", "") != decision["reason"]
-                or tools._norm_key(item["department"]) != tools._norm_key(state["target"]["department"])
-                or ("amount" in item and tools.parse_vnd_int(item["amount"]) != decision["amount"])):
+        dept = state["target"]["department"]
+        if (entry.get("status") != expected_status or entry.get("reason", "") != decision["reason"]
+                or tools._norm_key(entry.get("department", dept)) != tools._norm_key(dept)
+                or ("amount" in entry and tools.parse_vnd_int(entry["amount"]) != decision["amount"])):
             raise ValueError(f"{code}: saved status, reason, department or amount disagrees with plan")
-        if expected_status == "approved" and "amount" not in item:
-            raise ValueError(f"{code}: verify approved amount on screenshot")
         screenshot = state["committed"][code]
-        fields = ["identity_box", "status_box", "department_box"]
-        if expected_status == "rejected":
-            fields.append("reason_box")
-        if "amount" in item:
-            fields.append("amount_box")
-        for key in fields:
+        sample = state["inspected"][code]["screen"]
+        layout = state.get("result_layouts", {}).get(code, {}).get("candidates", {})
+        item = {**_select(entry.get("fields", {}), layout), **entry}
+        for name in ("identity_box", "department_box", "amount_box"):
+            located = _view_box(screenshot, sample, decision[name], identity=name == "identity_box")
+            if name in item:
+                supplied = item[name]
+                # Regions may have different margins, but must contain the located field.
+                if not all(abs(a - b) <= 5 for a, b in zip(supplied, located)):
+                    raise ValueError(f"{code}: result {name} does not match the inspected voucher")
+            item[name] = located
+        for key in ("status_box", "reason_box") if expected_status == "rejected" else ("status_box",):
             if key not in item:
                 raise ValueError(f"{code}: mark {key} on the saved result screenshot")
             _control_on_screen(screenshot, screenshot, item[key])
-        if len({tuple(item[key]) for key in fields}) != len(fields):
+        fields = [tuple(value) for key, value in item.items() if key.endswith("_box")]
+        if len(set(fields)) != len(fields):
             raise ValueError(f"{code}: mark separate regions for the result fields")
-        evidence[code] = item
+        amount_box = item["amount_box"]
+        actual = verify_voucher_amount(screenshot, amount_box)
+        source = "digit_templates"
+        if actual is None:
+            if not _same_amount_image(screenshot, amount_box, sample, decision["amount_box"]):
+                raise ValueError(f"{code}: result amount glyphs differ from the inspected voucher")
+            if decision["amount_source"] == "digit_templates":
+                actual, source = decision["amount"], "verified_glyphs"
+            else:
+                actual, request = _amount_challenge(root, state, "after", code, screenshot, amount_box,
+                                                    amount_readings or {})
+                source = "blind_crop_and_glyphs"
+                if request:
+                    requests.append(request)
+                    continue
+        if actual != decision["amount"]:
+            raise ValueError(f"{code}: saved amount disagrees with independent screenshot evidence")
+        evidence[code] = {**item, "amount": actual, "amount_source": source}
     state["verified"].update(evidence)
     state["pending"] = [code for code in state["target"]["rows"] if code not in state["verified"]]
+    if requests:
+        state["amount_readback"] = [item for item in readback if item["code"] not in evidence]
+    else:
+        state.pop("amount_readback", None)
     _save(root, state)
+    return requests
+
+
+def _box_center(box):
+    return (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+
+
+def _audit_page(path, state, layout):
+    """Pair repeated pending and department glyphs anywhere in the screenshot."""
+    rows = state["target"]["rows"]
+    if not rows:
+        return [], False
+    ref = next(iter(rows.values()))
+    sample = ref["sample"]
+    dept_box, pending_box = ref["department_box"], ref["pending_box"]
+    offset = pending_box[0] - dept_box[0]
+    dy = pending_box[1] - dept_box[1]
+    departments = visual.matches(path, sample, dept_box, approximate=True)
+    pending = visual.matches(path, sample, pending_box, approximate=True)
+    flagged = [(x, y) for _, x, y in departments if any(
+        abs(px - x - offset) <= max(17, abs(offset) // 6) and abs(py - y - dy) <= 8
+        for _, px, py in pending
+    )]
+    known = []
+    for code, row in rows.items():
+        pos = _find_text(path, row["sample"], row["code_box"])
+        if pos is not None and _locate_row(path, row, require_pending=False):
+            known.append((code, pos))
+    if not known or not departments or not layout:
+        return flagged, False
+    # The table must show the same columns. A status field too similar to the
+    # pending sample is uncertain even if it narrowly missed the match cutoff.
+    row = rows[known[0][0]]
+    shift = known[0][1][0] - row["code_box"][0]
+    columns = [row[key][0] + shift for key in ("code_box", "department_box", "pending_box")]
+    visible_rows = []
+    for fields in layout.values():
+        if not all(any(abs(box[0] - x) <= 14 for box in fields.values()) for x in columns):
+            continue
+        boxes = [min(fields.values(), key=lambda box: abs(box[0] - x)) for x in columns]
+        visible_rows.append(boxes)
+    if not visible_rows:
+        return flagged, False
+    for _, x, y in departments:
+        if not any(abs(y - pos[1]) <= 11 for _, pos in known):
+            return flagged, False
+    for _, department, status in visible_rows:
+        dept_similarity = visual.similarity(path, sample, dept_box, department[0] - dept_box[0],
+                                            department[1] - dept_box[1])
+        status_similarity = visual.similarity(path, sample, pending_box, status[0] - pending_box[0],
+                                              status[1] - pending_box[1])
+        if 0.56 <= dept_similarity < 0.83 or (dept_similarity >= 0.83 and status_similarity >= 0.60):
+            return flagged, False
+    bottom = max(box[3] for row in visible_rows for box in row)
+    # Unexplained controls below the last row could be a pager. Require separate
+    # visual coverage in that case, including pages reached via the pager.
+    footer = visual.pixels(path)[min(bottom + 10, visual.pixels(path).shape[0]):]
+    if footer.size and visual.ink(footer)[0].sum() > 120:
+        return flagged, False
+    return flagged, True
+
+
+def _same_view(before, after):
+    import numpy as np
+
+    a, b = visual.pixels(before), visual.pixels(after)
+    return a.shape == b.shape and np.count_nonzero(np.abs(a.astype(np.int16) - b) > 32) <= 120
+
+
+def _audit_output(audit):
+    result = {"audit_id": audit["id"], "audit_screens": [page["marked"] for page in audit["pages"]]}
+    if audit["found"]:
+        result["pending_detected"] = True
+    return result
+
+
+def _audit(root, state, *, retry=False, next_page=None):
+    gc = tools.gui_client(work_dir=root)
+    previous = state.get("audit")
+    if previous and next_page is None and not retry:
+        return previous
+    if next_page is not None and (not previous or not previous["pages"]):
+        raise ValueError("Capture an audit screenshot before navigating to another list page")
+    serial = state.get("audit_serial", 0) + 1
+    state["audit_serial"] = serial
+    current = _capture(gc, root, f"audit_{serial}_current")["path"]
+    pages = list(previous["pages"]) if next_page else []
+    if next_page is not None:
+        # Bind the pager click to visible text outside the voucher rows on the
+        # latest annotated view. Never replay a row/voucher action during audit.
+        prior = pages[-1]
+        box = next_page["box"]
+        visual.template(prior["screen"], box)
+        if any(abs(_box_center(fields[next(iter(fields))])[1] - _box_center(box)[1]) <= 15
+               for fields in prior["candidates"].values()):
+            raise ValueError("Pager anchor must be outside the voucher rows")
+        if not _same_view(current, prior["screen"]):
+            raise ValueError("Pager screenshot is stale; capture the current list before clicking")
+        pos = _control_on_screen(current, prior["screen"], box, identity=True)
+        gc.act(_click(pos), wait_after=0.20, with_grid=False)
+    else:
+        if state["committed"]:
+            last = next(reversed(state["committed"]))
+            decision = state["decided"][last]
+            sample = state["inspected"][last]["screen"]
+            is_list = any(_locate_row(current, row, require_pending=False)
+                          for row in state["target"]["rows"].values())
+            if not is_list and _find_text(current, sample, decision["identity_box"]):
+                _back(gc, state["back"])
+        _back(gc, [{"type": "key", "keys": ["Home"]}])
+    started = _capture(gc, root, f"audit_{serial}_0")["path"]
+    paths = [started]
+    reached_end = False
+    nav = state.get("audit_actions") or [{"type": "key", "keys": ["Page_Down"]}] * 7
+    deadline = monotonic() + 22
+    for idx, key in enumerate(nav, 1):
+        if monotonic() >= deadline:
+            break
+        result = gc.act(key, wait_after=0.13, with_grid=False, save_path=root / f"audit_{serial}_{idx}.png")
+        path = result["screenshot_path"]
+        if all(not _same_view(path, seen) for seen in paths):
+            paths.append(path)
+        elif "audit_actions" not in state:
+            reached_end = True
+            break
+        elif idx == len(nav):
+            reached_end = True
+    for path in paths:
+        if any(_same_view(path, page["screen"]) for page in pages):
+            continue
+        layout = _layout(root, path, Path(path).stem, listing=True)
+        flags, comparable = _audit_page(path, state, layout["candidates"])
+        pages.append({"screen": path, **layout, "found": bool(flags), "comparable": comparable})
+    found = any(page["found"] for page in pages)
+    enough = len(pages) >= len(state.get("list_screens", []))
+    audit = {"id": f"A{serial}", "pages": pages, "found": found,
+             "pass": bool(not found and reached_end and enough and pages and all(page["comparable"] for page in pages))}
+    state["audit"] = audit
+    _save(root, state)
+    return audit
+
+
+def _apply_audit(root, state, readback):
+    audit = state.get("audit")
+    if not audit or readback.get("audit_id") != audit["id"]:
+        raise ValueError("Audit readback must refer to the fresh audit images")
+    pages = readback.get("pages", [])
+    if (Counter(p.get("page") for p in pages) != Counter(range(len(audit["pages"])))
+            or any(not isinstance(page.get("pending"), list) for page in pages)):
+        raise ValueError("Read every audit image independently and list its visible target pending vouchers")
+    if any(page["pending"] for page in pages):
+        audit["found"] = True
+        audit["pass"] = False
+    elif readback.get("complete") is True and not audit["found"]:
+        audit["pass"] = True
+    _save(root, state)
+    return audit
+
+
+@_session
+def audit_pending_vouchers(*, readback=None, refresh=False, next_page=None, work_dir=DEFAULT_WORK_DIR):
+    """Audit fresh list pages. Supply a pager text box only for independent page navigation."""
+    state = _load(work_dir)
+    if state["inflight"]:
+        raise ValueError("Recover the in-flight voucher before starting the list audit")
+    if readback is not None:
+        audit = _apply_audit(work_dir, state, readback)
+    else:
+        audit = _audit(work_dir, state, retry=refresh, next_page=next_page)
+    return {"audit_complete": True} if audit["pass"] else _audit_output(audit)
 
 
 @_session
 def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=False,
+                               audit_readback=None, amount_readings=None,
                                answer_path="/app/output/answer.json", work_dir=DEFAULT_WORK_DIR):
-    """Write only anchored pending vouchers. Finalize only after exact screenshot readback.
-
-    After an ambiguous click, take a screenshot first. Recovery accepts a manually read
-    pending or terminal status for the in-flight code and never blindly repeats a write.
-    """
+    """Write anchored vouchers, reconcile fresh list pages, and validate the observed report."""
+    started = monotonic()
     state = _load(work_dir)
-    if not state["decided"]:
+    if not state["decided"] and state["target"]["rows"]:
         raise ValueError("Resolve and validate all vouchers before commit")
+    if not state.get("roster_registered"):
+        raise ValueError("Register the roster before final audit")
     code = state["inflight"]
     if recovery is not None and not code:
         code = recovery.get("code")
@@ -470,9 +826,18 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
             expected = "approved" if decision["decision"] == "approve" else "rejected"
             if recovery.get("status") != expected or recovery.get("reason", "") != decision["reason"]:
                 raise ValueError("Recovery must show the exact planned saved result")
+            sample = state["inspected"][code]["screen"]
+            _view_box(shot["path"], sample, decision["identity_box"], identity=True)
+            _view_box(shot["path"], sample, decision["department_box"])
+            if _find_text(shot["path"], sample, decision["pending_box"]):
+                raise ValueError("Recovery screenshot still shows the pending status")
             _record_result(shot, work_dir, state, code)
+    if readback is None and amount_readings:
+        readback = state.get("amount_readback")
     if readback is not None:
-        _apply_readback(work_dir, state, readback)
+        requests = _apply_readback(work_dir, state, readback, amount_readings)
+        if requests:
+            return _amount_requests(work_dir, requests)
     remaining = [code for code in state["decided"] if code not in state["committed"]]
     if remaining and not verify_only:
         gc = tools.gui_client(work_dir=work_dir)
@@ -483,9 +848,12 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
             previous = state["decided"][last]
             if _find_text(path, state["inspected"][last]["screen"], previous["identity_box"]):
                 path = _back(gc, state["back"])["screenshot_path"]
+        deadline = monotonic() + 28
         for code in remaining:
+            if monotonic() >= deadline:
+                return {"resume_commit": True, "committed": list(state["committed"])}
             row = state["target"]["rows"][code]
-            path, point = _locate(gc, path, row, state["seek"])
+            path, point = _locate(gc, path, row, state["seek"], deadline)
             if point is None:
                 return {"missing_pending_row": code, "screen": path, "committed": list(state["committed"])}
             detail = gc.act(_click(point), wait_after=0.24, with_grid=True)
@@ -509,16 +877,28 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
             _record_result(result, work_dir, state, code)
             if any(c not in state["committed"] for c in remaining):
                 path = _back(gc, state["back"])["screenshot_path"]
-    if state["pending"]:
-        paths = [str(Path(state["committed"][code]).with_name(f"{code}_result_grid.png"))
+    if audit_readback is not None:
+        _apply_audit(work_dir, state, audit_readback)
+    remaining = set(state["target"]["rows"]) - set(state["committed"])
+    audit = None
+    if not remaining:
+        if state.get("audit") is None and monotonic() - started > 27:
+            return {"resume_audit": True, "pending_verification": state["pending"]}
+        audit = _audit(work_dir, state)
+    if state["pending"] or not audit or not audit["pass"]:
+        paths = [state["result_layouts"][code]["marked"]
                  for code in state["pending"] if code in state["committed"]]
-        return {"pending_verification": state["pending"], "result_sheets": _sheets(work_dir, paths, "results")}
-    approved = {code: state["decided"][code]["amount"] for code, item in state["verified"].items()
+        output = {"pending_verification": state["pending"], "result_sheets": _sheets(work_dir, paths, "results")}
+        if audit and not audit["pass"]:
+            output.update(_audit_output(audit))
+        return output
+    approved = {code: item["amount"] for code, item in state["verified"].items()
                 if item["status"] == "approved"}
     rejected = {code: item["reason"] for code, item in state["verified"].items() if item["status"] == "rejected"}
-    report = tools.voucher_report(approved, rejected, target_codes=state["target"]["rows"])
+    empty = not state["target"]["rows"]
+    report = tools.voucher_report(approved, rejected, target_codes=state["target"]["rows"], audited_empty=empty)
     tools.write_json_checked(answer_path, report)
-    check = tools.validate_d1_output(FAMILY, answer_path)
+    check = tools.validate_d1_output(FAMILY, answer_path, audited_empty=empty)
     if not check["valid"]:
         raise RuntimeError(check["errors"])
     return {"ok": True, "verified": len(state["verified"]), "total": report["tong_tien_duyet"]}

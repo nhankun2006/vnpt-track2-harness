@@ -1,4 +1,5 @@
 """Offline screenshot-based voucher resolver regressions."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -25,20 +26,37 @@ class ScreenshotDesktop:
         self.pdf_read = False
         self.interrupt = False
         self.confirmation = False
+        self.actions = []
+        self.x_shift = 0
+        self.highlight = False
+        self.page_size = 10
+        self.page = 0
+        self.input_selected = False
+        self.typed_reason = ""
 
     def screenshot(self, path, *, with_grid):
         screen = Image.new("RGB", (820, 640), "white")
         draw = ImageDraw.Draw(screen)
         if self.view == "list":
-            for k, index in enumerate(self.order):
+            draw.text((95, 95), "Voucher approval policy", fill="#1945a7")
+            visible = self.order[self.page * self.page_size:(self.page + 1) * self.page_size]
+            for k, index in enumerate(visible):
                 y = 135 + k * 65
-                draw.text((30, y), self.codes[index], fill="black")
-                draw.text((140, y), self.dept[index], fill="black")
-                draw.text((260, y), self.status[index], fill="black")
+                dx = self.x_shift
+                if self.highlight and index == 0:
+                    draw.rectangle((8, y - 1, 420, y + 16), fill="#e7edff")
+                    draw.polygon([(390, y), (395, y + 2), (393, y + 8)], fill="#253457")
+                draw.text((30 + dx, y), self.codes[index], fill="black")
+                draw.text((140 + dx, y), self.dept[index], fill="black")
+                draw.text((260 + dx, y), self.status[index], fill="black")
         elif self.view == "policy":
-            draw.text((40, 100), "Policy: MISSING_STAMP", fill="black")
+            draw.rectangle((0, 50, 820, 580), fill="#dfdfdf")
+            draw.text((40, 100), "Policy: reject missing stamp (MISSING_STAMP)", fill="black")
         else:
             index = self.detail
+            draw.rectangle((0, 52, 820, 80), fill="#dce4ff" if self.status[index] == "Pending" else "#bcdfba")
+            draw.text((90, 470), "Voucher document", fill="black")
+            draw.text((90, 500), "Stamp: present" if index != 1 else "Stamp: missing", fill="black")
             for y, label in ((100, self.codes[index]), (140, self.dept[index]),
                              (180, str(self.amounts[index])), (220, self.status[index])):
                 draw.text((90, y), label, fill="black")
@@ -73,32 +91,71 @@ class ScreenshotDesktop:
     def crop_voucher_regions(self, path, *, regions, prefix, scale):
         return tools.crop_image_regions(path, regions, self.root, prefix=prefix, scale=scale)
 
-    def _save_result(self, action):
+    def _save_result(self, reason):
         self.writes.append(self.codes[self.detail])
-        self.reason[self.detail] = action[-2]["text"] if len(action) > 1 else ""
-        self.status[self.detail] = "Rejected" if self.reason[self.detail] else "Approved"
-        self.order = [self.order[1], self.order[2], self.order[0]]
+        self.reason[self.detail] = reason
+        self.status[self.detail] = "Rejected" if reason else "Approved"
+        self.order = [*self.order[1:], self.order[0]]
+        self.typed_reason = ""
+        self.input_selected = False
         if self.interrupt:
             self.interrupt = False
             raise RuntimeError("transport interrupted after save")
 
-    def act(self, actions, *, wait_after, with_grid, save_path=None):
-        batch = actions if isinstance(actions, list) else [actions]
-        last = batch[-1]
-        if last["type"] == "key":
-            self.view = "list"
+    def dispatch(self, action):
+        self.actions.append(action)
+        if action["type"] == "key":
+            key = action["keys"]
+            if self.view == "list" and key == ["Page_Down"]:
+                self.page = min(self.page + 1, (len(self.order) - 1) // self.page_size)
+            elif self.view == "list" and key == ["Home"]:
+                self.page = 0
+            else:
+                self.view = "list"
+        elif action["type"] == "scroll":
+            return
+        elif action["type"] == "type":
+            if not self.input_selected:
+                raise ValueError("Typed outside the visible reason input")
+            self.typed_reason = action["text"]
         elif self.view == "list":
-            self.detail = self.order[(last["y"] - 135) // 65]
-            self.view = "detail"
+            x, y = action["x"], action["y"]
+            if 90 <= x <= 250 and 92 <= y <= 113:
+                self.view = "policy"
+            else:
+                if not 28 + self.x_shift <= x <= 68 + self.x_shift:
+                    raise ValueError("Click must be in the visible voucher link")
+                self.detail = self.order[self.page * self.page_size + (y - 135) // 65]
+                self.view = "detail"
         elif self.view == "confirm":
+            if not 425 <= action["x"] <= 520 or not 255 <= action["y"] <= 280:
+                raise ValueError("Click must be in the visible confirmation control")
             self.view = "detail"
-            self._save_result(self.confirm_batch)
-        elif self.confirmation:
-            self.confirmation = False
-            self.view = "confirm"
-            self.confirm_batch = batch
+            self._save_result(self.confirm_reason)
         else:
-            self._save_result(batch)
+            y = action["y"]
+            if not 425 <= action["x"] <= 505:
+                raise ValueError("Click must be on a voucher control")
+            if 380 <= y <= 396:
+                self.input_selected = True
+                return
+            if 299 <= y <= 317:
+                reason = ""
+            elif 339 <= y <= 357 and self.typed_reason:
+                reason = self.typed_reason
+            else:
+                raise ValueError("Click must be on the visible approve/reject control")
+            if self.confirmation:
+                self.confirmation = False
+                self.view = "confirm"
+                self.confirm_reason = reason
+            else:
+                self._save_result(reason)
+
+    def act(self, actions, *, wait_after, with_grid=False, save_path=None):
+        batch = actions if isinstance(actions, list) else [actions]
+        for action in batch:
+            self.dispatch(action)
         path = save_path or self.root / "live.png"
         result = self.screenshot(path, with_grid=True)
         return {**result, "screenshot_path": str(path), "viewport_changed": True}
@@ -191,6 +248,11 @@ class VoucherWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside"):
             gui.collect_voucher_evidence(roster, **self.opts)
         self.assertEqual(self.desktop.writes, [])
+        wrong = dict(roster["rows"][1], department="Funding", code="PC-303",
+                     code_box=box(30, 265, "PC-303"), department_box=box(140, 265, "Operations"),
+                     pending_box=box(260, 265, "Pending"), click=[55, 269])
+        with self.assertRaisesRegex(ValueError, "learned pending target row"):
+            gui.collect_voucher_evidence(dict(roster, rows=[roster["rows"][0], wrong]), **self.opts)
         with self.assertRaises(ValueError):
             tools.voucher_report({}, {})
 
@@ -218,3 +280,148 @@ class VoucherWorkflowTests(unittest.TestCase):
         }, **self.opts)
         self.assertEqual(result["recovered"], "PC-101")
         self.assertEqual(self.desktop.writes, ["PC-101"])
+
+
+    def test_audit_finds_wrong_page_count_and_recovers_omitted_voucher(self):
+        roster = self.discover_and_roster()
+        first, second = self.decisions()
+        gui.collect_voucher_evidence(dict(roster, rows=roster["rows"][:1], page_counts=[1]), **self.opts)
+        gui.resolve_vouchers([first], reason_codes=["MISSING_STAMP"], **self.opts)
+        result = gui.commit_and_verify_vouchers(answer_path=self.answer, **self.opts)
+        self.assertTrue(result["pending_detected"], result)
+        audit = gui._load(self.root)["audit"]
+        approved, rejected = self.readback()
+        false_clear = dict(audit_id=audit["id"], complete=True,
+                           pages=[dict(page=i, pending=[]) for i in range(len(audit["pages"]))])
+        result = gui.commit_and_verify_vouchers(readback=[approved], audit_readback=false_clear,
+                                                answer_path=self.answer, **self.opts)
+        self.assertTrue(result["pending_detected"])
+        self.assertFalse(self.answer.exists())
+        page = audit["pages"][0]
+        current_index = self.desktop.order.index(1)
+        row_id = f"R{current_index + 1}"
+        self.assertIn(row_id, page["candidates"])
+        gui.collect_voucher_evidence(dict(department="Funding", complete=True, audit_id=audit["id"],
+                                         columns=dict(code_box="C1", department_box="C2", pending_box="C3"),
+                                         rows=[dict(list_index=0, row_id=row_id, code="PC-202")]), **self.opts)
+        gui.resolve_vouchers([second], reason_codes=["MISSING_STAMP"], **self.opts)
+        gui.commit_and_verify_vouchers(**self.opts)
+        result = gui.commit_and_verify_vouchers(readback=[rejected], answer_path=self.answer, **self.opts)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.desktop.writes, ["PC-101", "PC-202"])
+        self.assertEqual(json.loads(self.answer.read_text()), {
+            "da_duyet": ["PC-101"], "tu_choi": {"PC-202": "MISSING_STAMP"}, "tong_tien_duyet": 1200,
+        })
+        self.assertEqual(set(gui._load(self.root)["verified"]), {"PC-101", "PC-202"})
+
+    def test_amount_decision_and_readback_cannot_repeat_wrong_number(self):
+        roster = self.discover_and_roster()
+        gui.collect_voucher_evidence(roster, **self.opts)
+        first, second = self.decisions()
+        first["amount"] = 98765
+        approved, _ = self.readback()
+        approved["amount"] = 98765
+        with self.assertRaisesRegex(ValueError, "independent screenshot"):
+            gui.resolve_vouchers([first, second], reason_codes=["MISSING_STAMP"], **self.opts)
+        self.assertFalse(self.desktop.writes)
+        self.assertFalse(self.answer.exists())
+        first["amount"] = 1200
+        gui.resolve_vouchers([first, second], reason_codes=["MISSING_STAMP"], **self.opts)
+        self.desktop.amounts = [98765, 2800, 3400]
+        result = gui.commit_and_verify_vouchers(answer_path=self.answer, **self.opts)
+        self.assertIn("amount", result["check"])
+        self.assertFalse(self.desktop.writes)
+
+    def test_shift_hover_and_close_codes_with_equal_amounts(self):
+        self.desktop.codes = ["PC-101", "PC-102", "PC-303"]
+        self.desktop.amounts = [1200, 1200, 3400]
+        self.prepare()
+        self.desktop.order = [1, 2, 0]
+        self.desktop.x_shift = 47
+        self.desktop.highlight = True
+        result = gui.commit_and_verify_vouchers(**self.opts)
+        self.assertEqual(result["pending_verification"], ["PC-101", "PC-102"], result)
+        self.assertEqual(self.desktop.writes, ["PC-101", "PC-102"])
+        self.assertEqual(self.desktop.status, ["Approved", "Rejected", "Pending"])
+
+    def test_missing_or_ambiguous_anchor_cannot_mutate(self):
+        self.prepare()
+        self.desktop.codes = ["PC-109", "PC-202", "PC-303"]
+        self.assertEqual(gui.commit_and_verify_vouchers(**self.opts)["missing_pending_row"], "PC-101")
+        self.desktop.codes = ["PC-101", "PC-101", "PC-303"]
+        self.assertEqual(gui.commit_and_verify_vouchers(**self.opts)["missing_pending_row"], "PC-101")
+        self.assertFalse(self.desktop.writes)
+
+    def test_audit_checks_second_view_even_when_roster_has_one_entry(self):
+        roster = self.discover_and_roster()
+        gui.collect_voucher_evidence(dict(roster, rows=roster["rows"][:1], page_counts=[1]), **self.opts)
+        gui.resolve_vouchers(self.decisions()[:1], reason_codes=["MISSING_STAMP"], **self.opts)
+        self.desktop.page_size = 1
+        result = gui.commit_and_verify_vouchers(answer_path=self.answer, **self.opts)
+        self.assertTrue(result["pending_detected"], result)
+        self.assertEqual(len(result["audit_screens"]), 3)
+        self.assertFalse(self.answer.exists())
+
+    def test_genuinely_empty_requires_fresh_independent_audit(self):
+        self.desktop.dept = ["Other", "Other", "Operations"]
+        roster = self.discover_and_roster()
+        gui.collect_voucher_evidence(dict(roster, rows=[], page_counts=[0]), **self.opts)
+        first = gui.commit_and_verify_vouchers(answer_path=self.answer, **self.opts)
+        self.assertFalse(self.answer.exists())
+        audit = dict(audit_id=first["audit_id"], complete=True, pages=[dict(page=0, pending=[])])
+        done = gui.commit_and_verify_vouchers(audit_readback=audit, answer_path=self.answer, **self.opts)
+        self.assertEqual(done, {"ok": True, "verified": 0, "total": 0})
+        self.assertEqual(json.loads(self.answer.read_text()), {"da_duyet": [], "tu_choi": {}, "tong_tien_duyet": 0})
+
+    def test_uncertain_amount_uses_separate_unlabelled_crops_before_and_after(self):
+        roster = self.discover_and_roster()
+        gui.collect_voucher_evidence(roster, **self.opts)
+        decisions = self.decisions()
+        approved, rejected = self.readback()
+        with patch.object(gui, "verify_voucher_amount", return_value=None):
+            result = gui.resolve_vouchers(decisions, reason_codes=["MISSING_STAMP"], **self.opts)
+            self.assertEqual(len(result["amount_ids"]), 2)
+            self.assertNotIn("1200", json.dumps(result))
+            self.assertNotIn("2800", json.dumps(result))
+            self.assertFalse(self.desktop.writes)
+            before = dict(zip(result["amount_ids"], (1200, 2800)))
+            gui.resolve_vouchers(decisions, reason_codes=["MISSING_STAMP"], amount_readings=before, **self.opts)
+            gui.commit_and_verify_vouchers(**self.opts)
+            result = gui.commit_and_verify_vouchers(readback=[approved, rejected], answer_path=self.answer, **self.opts)
+            self.assertEqual(len(result["amount_ids"]), 2)
+            self.assertFalse(self.answer.exists())
+            self.assertTrue(set(before).isdisjoint(result["amount_ids"]))
+            after = dict(zip(result["amount_ids"], (1200, 2800)))
+            self.assertTrue(gui.commit_and_verify_vouchers(amount_readings=after, answer_path=self.answer,
+                                                           **self.opts)["ok"])
+        self.assertEqual(self.desktop.writes, ["PC-101", "PC-202"])
+
+    def test_visual_amount_normalizes_vietnamese_format_in_both_themes(self):
+        from PIL import ImageFont
+
+        path = self.root / "amount.png"
+        try:
+            font = ImageFont.truetype("LiberationSans-Regular.ttf", 18)
+        except OSError:
+            self.skipTest("Liberation Sans is unavailable in this test environment")
+        for bg, fg in (("white", "black"), ("#252730", "#e8e8e8")):
+            for text in ("1.234.567 ₫", "1,234,567 VND", "1 234 567"):
+                screen = Image.new("RGB", (350, 75), bg)
+                draw = ImageDraw.Draw(screen)
+                draw.text((20, 20), text, fg, font=font)
+                left, top, right, bottom = draw.textbbox((20, 20), text, font=font)
+                screen.save(path)
+                self.assertEqual(gui.verify_voucher_amount(path, [left - 4, top - 4, right + 4, bottom + 4]),
+                                 1234567, text)
+
+
+    def test_shared_field_cache_rejects_moved_detail_control(self):
+        reference = {}
+        selected = dict(code="PC-101", identity_box=[20, 10, 43, 22],
+                        submit_box=[30, 100, 64, 121], fields={})
+        gui._confirm_shared_layout(selected, {"submit_box": "B1"}, reference, "approve")
+        moved = dict(selected, code="PC-102", submit_box=[30, 150, 65, 171])
+        with self.assertRaisesRegex(ValueError, "layout moved"):
+            gui._confirm_shared_layout(moved, {"submit_box": "B1"}, reference, "approve")
+        gui._confirm_shared_layout(dict(moved, fields={"submit_box": "B3"}),
+                                   {"submit_box": "B1"}, reference, "approve")

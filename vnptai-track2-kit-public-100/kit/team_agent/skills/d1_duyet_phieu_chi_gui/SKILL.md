@@ -1,41 +1,51 @@
 ---
 name: d1_duyet_phieu_chi_gui
-description: Resolver-first, screenshot-only review of payment vouchers with persistent state, batch evidence and verified answer.json.
+description: Duyệt phiếu chi qua ảnh desktop với candidate ID, xác minh số tiền và rà soát danh sách sau khi ghi.
 ---
 
-## Duyệt phiếu chi qua Desktop GUI
+Mỗi execute dùng `import d1_gui as g`. Session ở `/tmp/d1_gui/voucher.json`. Chỉ dùng screenshot và action GUI được phép. Các ID trên ảnh giúp chọn vùng chữ. Hộp thủ công `[x0,y0,x1,y1]` là phương án khi bộ nhận diện bỏ sót. Dùng ảnh raw/gốc cho đối chiếu pixel.
 
-Dùng `import d1_gui as g` ở mỗi execute. Session mặc định ở `/tmp/d1_gui/voucher.json` lưu danh sách mục tiêu, ảnh quy chế, ảnh phiếu, quyết định, thao tác đang chờ xác nhận và kết quả. Resolver chỉ dùng screenshot và action của `d1_tools.GuiClient`. Tọa độ lấy từ ảnh có grid đang mở. Hộp chữ có dạng `[x0,y0,x1,y1]` và bao vừa đủ chữ, tránh đường viền, nền nút và con trỏ. Điểm click có dạng `[x,y]`.
+## 1. Quy chế và danh sách
 
-### 1. Mở và đọc quy chế
 ```python
 import d1_gui as g
 print(g.discover_gui_task())
-# Sau khi xem grid và xác định link
-print(g.discover_gui_task(policy_link=[x,y], scroll_pages=1))
 ```
-Đọc mọi `policy_pages` bằng view_image song song. Dựa vào số trang trên trình xem PDF để lấy đủ ảnh. Nếu còn thiếu, dùng `discover_gui_task(policy_scroll={"type":"scroll","x":x,"y":y,"dy":5})` ở vị trí nhìn thấy trên ảnh. Gọi lại `g.discover_gui_task(policy_evidence=excerpt, pages_read=N)` với N bằng số ảnh đã trả về. Resolver đọc state từ đĩa. Nếu PDF mở cùng tab, truyền `pdf_back=[{"type":"key","keys":["alt","Left"]}]`. Nếu cần trang tiếp theo của danh sách, truyền `list_navigation` là các action đọc/điều hướng từ ảnh hiện tại. Giữ danh sách hiển thị được phiếu sau khi duyệt để Python có thể mở lại xác minh.
 
-### 2. Lập danh sách và lấy ảnh phiếu
-Đọc mọi trang danh sách. Đếm số phiếu **đúng phòng ban, đang chờ duyệt** trên từng ảnh `list_index` trước khi định vị từng dòng. `roster={"department": ten_phong, "complete": True, "page_counts": [so_phieu_tung_anh], "rows": [...]}`.
-Mỗi dòng gồm `code, department, status="pending", list_index, code_box, department_box, pending_box, click`. `click` phải nằm trong `code_box` nếu mã là link. Nếu link riêng, thêm `link_box` bao chữ link ở cùng hàng và đặt `click` trong hộp này. Đừng thêm phiếu đã xử lý hoặc phòng khác.
+Xem `marked` một lần để đọc danh sách, phòng ban, trạng thái và link quy chế. Gọi `g.discover_gui_task(policy_link="L1")` với ID của **đúng link quy chế**. Khi thiếu ID, xem `grid` và truyền điểm `[x,y]` trên link. Xem mọi `policy_pages` song song. Nếu còn đoạn PDF chưa thấy, gọi `discover_gui_task(policy_scroll={"type":"scroll","x":x,"y":y,"dy":5})` dựa trên ảnh. Nếu PDF mở cùng tab, dùng `pdf_back=[{"type":"key","keys":["alt","Left"]}]`.
+
+Đếm và xác định mọi phiếu mục tiêu đang chờ duyệt, kể cả khi có trang/cuộn tiếp. Khi danh sách sau khi đóng PDF giống ảnh đầu, gộp xác nhận quy chế và thu thập phiếu cùng execute. Nếu khác, xem danh sách mới, dùng đúng `list_index` và ID mới. Ví dụ cấu trúc danh sách:
 
 ```python
 import d1_gui as g
+g.discover_gui_task(policy_evidence=excerpt, pages_read=N)
+roster = dict(department=department, complete=True,
+              columns=dict(code_box=code_col, department_box=dept_col, pending_box=status_col),
+              rows=[dict(code=voucher_code, row_id=row_id, list_index=0) for voucher_code,row_id in targets])
 print(g.collect_voucher_evidence(roster))
 ```
-Có thể truyền `back_actions` nếu chi tiết mở tab mới, và `seek_actions` để dò lại vị trí khi cuộn hoặc đổi trang. Dùng mảng `keys`, ví dụ `[{"type":"key","keys":["Home"]},{"type":"key","keys":["Page_Down"]}]`. Xem `contact_sheets` song song. Khi chữ ký, dấu hoặc số tiền mờ, chỉ xem các crop liên quan. Tọa độ ghi theo grid từng phiếu trong `inspected` của session, không theo tọa độ contact sheet.
 
-### 3. Quyết định và commit trong cùng execute
-`decisions` là list có đúng một dict mỗi phiếu. Điền `code, department, status="pending", amount` theo ảnh và `decision="approve"` hoặc `"reject"` theo quy chế. Đánh dấu `identity_box` quanh mã phiếu chi trong chi tiết, `department_box` quanh phòng ban, `pending_box` quanh trạng thái chờ, `amount_box` quanh số tiền và `submit_box` quanh chữ trên nút cần click. Từ chối cần một `reason` trong danh sách mã theo quy chế, `reason_box` quanh placeholder hoặc nhãn duy nhất của ô lý do. Nếu lấy nhãn ngoài ô, thêm `reason_offset=[dx,dy]` để định vị ô nhập theo nhãn. Duyệt không cần lý do.
+Dùng `link_box` trong `columns` nếu link mở phiếu ở cột riêng, và `columns` riêng từng dòng nếu đổi bố cục. Khi dùng hộp thủ công có thể truyền `code_box, department_box, pending_box, link_box, click` trực tiếp trên dòng. Nếu cần, dùng `list_navigation` để chụp trang danh sách mới, `seek_actions` để tìm dòng khi cuộn và `back_actions` để quay lại. Tổ hợp phím gửi dạng mảng `keys`. Đọc `contact_sheets` song song theo tên phiếu. Chỉ xem crop riêng nếu số tiền, chữ ký hoặc con dấu khó đọc.
+
+## 2. Quyết định, xác minh tiền và ghi
+
+`decisions` gồm `code, decision="approve"/"reject", amount` đọc từ ảnh. Phiếu từ chối có một `reason` đúng quy chế. Chọn ID cho mã phiếu, phòng ban, trạng thái chờ, số tiền và nút ghi. Chia sẻ cùng `layout_fields` nếu ID có cùng nghĩa trên các ảnh. Nếu bố cục thay đổi, dùng `fields` riêng theo phiếu. Định vị ô nhập lý do bằng placeholder/nhãn trong `reason_box`. Với nhãn ngoài ô, có thể dùng `reason_offset=[dx,dy]` theo ảnh.
 
 ```python
 import d1_gui as g
-g.resolve_vouchers(decisions, reason_codes=codes_from_policy)
-print(g.commit_and_verify_vouchers())
+fields = dict(identity_box=id_field, department_box=dept_field, pending_box=status_field,
+              amount_box=amount_field, submit_box=approve_control, reject_box=reject_control,
+              reason_box=reason_control)
+res = g.resolve_vouchers(decisions, reason_codes=policy_codes, layout_fields=fields)
+print(g.commit_and_verify_vouchers() if res.get("ok") else res)
 ```
 
-### 4. Verify từ ảnh sau ghi
-Xem `result_sheets` song song. Dùng ảnh grid riêng nếu ô chữ nhỏ. Truyền `readback` là list gồm `code, department, status` ("approved"/"rejected"), `identity_box, department_box, status_box` đọc lại từ ảnh kết quả. Với duyệt, thêm `amount, amount_box`. Với từ chối, thêm `reason, reason_box`. Gọi `g.commit_and_verify_vouchers(readback=readback, verify_only=True)`. Chỉ khi đủ phiếu, mã, phòng ban, lý do và tổng tiền khớp thì resolver ghi `answer.json` rồi chạy `d1_tools.validate_d1_output`.
+Nếu nhận `amount_ids` và `amount_sheets`, đọc riêng các crop tiền theo ID rồi gọi lại `resolve_vouchers(..., amount_readings={id: value})`. Đọc chữ số trực tiếp trên crop. Nếu giá trị khác số đã dùng để quyết định, kiểm tra lại điều kiện duyệt trước khi gọi commit. Resolver đối chiếu lại mã phiếu, phòng ban và tiền trên ảnh hiện tại trước khi click.
 
-Nếu cần recovery, gọi `g.commit_and_verify_vouchers()` để chụp ảnh hiện tại. Với modal đúng mã phiếu, truyền `recovery` gồm `code, department, status="confirmation", identity_box, confirm_box`. Nếu lưu thành công, truyền mã, phòng, trạng thái và lý do thấy trên ảnh với `status="approved"` hoặc `"rejected"` rồi verify ảnh kết quả. Nếu chưa lưu, quay về danh sách bằng thao tác đọc, xác nhận đúng phiếu vẫn chờ và truyền `status="pending"`. Một lỗi ghi file sau khi app đã xác minh có thể phục hồi bằng `verify_only=True`.
+Nếu nhận `recovery_code`, xem ảnh hiện tại. Với modal đúng mã phiếu, dùng `recovery={code,department,status:"confirmation",identity_box,confirm_box}`. Với kết quả đã lưu, dùng `status="approved"/"rejected"` và mã lý do thấy trên ảnh. Nếu chắc chắn chưa lưu, quay về danh sách và truyền `status="pending"` để resolver kiểm tra lại hàng trước khi thử. Nếu nhận `resume_collection`, `resume_commit` hoặc `resume_audit`, gọi tiếp hàm tương ứng để tiếp tục phần chưa làm.
+
+## 3. Verify trạng thái và rà soát sau ghi
+
+Xem `result_sheets` song song. Mỗi dict `readback` gồm `code, status="approved"/"rejected"` và `fields={"status_box": id}`. Với từ chối, thêm `reason` và ID `fields["reason_box"]`. Resolver đối chiếu lại mã phiếu, phòng ban và giá trị tiền từ ảnh gốc. Gọi `g.commit_and_verify_vouchers(readback=readback, verify_only=True)`. Nếu cần crop số tiền sau ghi, trả `amount_readings` qua cùng hàm. Khi đủ bằng chứng, hàm ghi `answer.json` và dùng `d1_tools.validate_d1_output`.
+
+Resolver tự quay lại danh sách, quét các viewport mới rồi rà mẫu phòng ban và trạng thái chờ trước khi xuất file. Nếu trả `audit_screens`, đọc lại từng ảnh audit độc lập. Gửi `audit_readback={"audit_id": id, "complete": True, "pages": [{"page": index, "pending": [codes]}]}` trong cùng lượt xác minh. Chỉ khai `complete=True` nếu đã xem đến cuối danh sách. Nếu có nút sang trang, có thể dùng `g.audit_pending_vouchers(next_page={"box": pager_box})` theo ảnh audit mới nhất để thêm ảnh trang. Khi phát hiện phiếu thiếu, bổ sung các dòng mới vào `roster` với `audit_id`, `list_index` theo thứ tự ảnh audit, rồi gọi lại collect, resolve và commit. Phiếu đã lưu/xác minh được giữ trong session.

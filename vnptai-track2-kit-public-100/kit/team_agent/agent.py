@@ -785,13 +785,15 @@ def _d1_system_guidance(family: str) -> str:
         return (
             f"\n[D1 Hybrid Strategy — {family} | Desktop GUI /app/.gui_token | Target: 6–10 steps]\n"
             f"Load search_skill(name='{skill}'). In execute: import d1_gui as g; print(g.discover_gui_task()). "
-            "View the grid, open the policy with discover_gui_task(policy_link=[x,y]), read all policy screenshots "
-            "and acknowledge them with policy_evidence/pages_read. The resolver calls d1_tools.GuiClient.mark_pdf_opened and saves state across executes. "
-            "Annotate the complete pending roster for the target department from the saved list screenshots. "
-            "Use collect_voucher_evidence to open and crop in batch, then view the contact sheets in parallel. "
-            "Read the amounts, signatures and seals. Call resolve_vouchers and commit_and_verify_vouchers in one execute. "
-            "Read saved result screenshots and submit structured readback to produce answer.json via validate_d1_output. "
-            "For a recovery_code, inspect the current screenshot and use the recovery protocol in the skill. "
+            "View the marked list once, choose the policy link candidate, and read its screenshots. "
+            "The resolver calls d1_tools.GuiClient.mark_pdf_opened and saves state across executes. "
+            "Acknowledge policy and collect the target roster in one execute when the list layout stays the same. "
+            "Use R/C row and field IDs from the candidate overlays, then view the voucher contact sheets in parallel. "
+            "Submit decisions and policy reason codes. Combine resolve_vouchers with commit_and_verify_vouchers "
+            "when amount evidence is ready. If requested, independently read only the amount crops. "
+            "Read saved statuses and reasons from the result sheets. The resolver audits fresh list screenshots "
+            "for overlooked pending target vouchers before it writes answer.json via validate_d1_output. "
+            "Use the recovery protocol in the skill for an uncertain write, incomplete audit, or missing voucher. "
             "Only use the screenshot/action interface and key arrays in the form {'type':'key','keys':['alt','Left']}."
         )
     resolver_fn = {
