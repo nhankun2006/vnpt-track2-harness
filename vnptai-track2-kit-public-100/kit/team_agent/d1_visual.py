@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=64)
 def _pixels(path, modified, size):
     import numpy as np
     from PIL import Image
@@ -49,7 +49,7 @@ def _strong_ink(gray, light):
     return (gray >= threshold if light else gray <= threshold), int(threshold)
 
 
-@lru_cache(maxsize=100)
+@lru_cache(maxsize=512)
 def _template(path, modified, size, box):
     shape, light = ink(crop(path, list(box)))
     if shape.sum() < 12 or shape.mean() > 0.80 or min(shape.shape) < 4 or shape.size > 28000:
@@ -62,7 +62,7 @@ def template(path, box):
     return _template(str(path), stat.st_mtime_ns, stat.st_size, tuple(box))
 
 
-@lru_cache(maxsize=10)
+@lru_cache(maxsize=48)
 def _masks(path, modified, size, light, threshold):
     gray = _pixels(path, modified, size)
     return tuple(gray >= level if light else gray <= level
@@ -188,11 +188,12 @@ def _runs(mask, *, gap=0):
     return [(int(group[0]), int(group[-1]) + 1) for group in groups]
 
 
-def detect_layout(path, *, listing=False, links=()):
+@lru_cache(maxsize=32)
+def _detect_layout_cached(path, modified, size, listing, links_key):
     """Group text into bands and fields; separate links and filled-control labels."""
     import numpy as np
 
-    gray = pixels(path)
+    gray = _pixels(path, modified, size)
     height, width = gray.shape
     # A row-wise background model tolerates zebra rows, dark chrome, and thin borders.
     bg = np.median(gray[:, :width:8], axis=1).astype(np.int16)
@@ -215,18 +216,28 @@ def detect_layout(path, *, listing=False, links=()):
             boxes.append([max(0, left - 2), max(0, top + int(local_y[0]) - 2),
                           min(width, right + 2), min(height, top + int(local_y[-1]) + 3)])
         if listing and len(boxes) >= 2:
-            rows[f"R{len(rows) + 1}"] = {f"C{i}": box for i, box in enumerate(boxes, 1)}
+            rows[f"R{len(rows) + 1}"] = {f"C{i}": tuple(box) for i, box in enumerate(boxes, 1)}
         if not listing:
             for box in boxes:
                 x0, y0, x1, y1 = box
                 inner = gray[y0:y1, x0:x1]
                 filled = abs(float(np.median(inner)) - float(bg[(y0 + y1) // 2])) >= 48
-                fields[f"{'B' if filled else 'F'}{len(fields) + 1}"] = box
+                fields[f"{'B' if filled else 'F'}{len(fields) + 1}"] = tuple(box)
     if not listing:
-        for box in links:
+        for box in links_key:
             if not any(abs(box[0] - b[0]) < 8 and abs(box[1] - b[1]) < 8 for b in fields.values()):
-                fields[f"L{len(fields) + 1}"] = box
+                fields[f"L{len(fields) + 1}"] = tuple(box)
     return rows if listing else fields
+
+
+def detect_layout(path, *, listing=False, links=()):
+    """Group text into bands and fields; separate links and filled-control labels."""
+    stat = Path(path).stat()
+    links_key = tuple(tuple(box) for box in links)
+    cached = _detect_layout_cached(str(path), stat.st_mtime_ns, stat.st_size, bool(listing), links_key)
+    if listing:
+        return {row_id: {col: list(box) for col, box in cols.items()} for row_id, cols in cached.items()}
+    return {field_id: list(box) for field_id, box in cached.items()}
 
 
 def annotate(path, output, layout, *, listing=False):
@@ -351,3 +362,252 @@ def amount_crop(path, box, output):
     image = Image.fromarray(gray)
     image.resize((image.width * 4, image.height * 4), Image.Resampling.LANCZOS).save(output)
     return str(output)
+
+
+def text_crop(path, box, output):
+    """Save an unlabelled 4x zoomed crop of a status or reason field."""
+    return amount_crop(path, box, output)
+
+
+@lru_cache(maxsize=1)
+def _candidate_fonts():
+    from PIL import ImageFont
+
+    fonts = [ImageFont.load_default()]
+    for size in (10, 12, 14, 16, 18, 22):
+        fonts.append(ImageFont.load_default(size=size))
+    for name in (
+        "LiberationSans-Regular.ttf",
+        "LiberationSans-Bold.ttf",
+        "DejaVuSans.ttf",
+        "DejaVuSans-Bold.ttf",
+        "NotoSans-Regular.ttf",
+        "Arial.ttf",
+        "Tahoma.ttf",
+    ):
+        for size in (11, 13, 15, 18, 22):
+            try:
+                fonts.append(ImageFont.truetype(name, size))
+            except OSError:
+                break
+    return tuple(fonts)
+
+
+def _normalize_text_mask(mask, size=(160, 28)):
+    import numpy as np
+    from PIL import Image
+
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 4:
+        return None
+    cropped = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = cropped.shape
+    if h < 3 or w < 3:
+        return None
+    resized = Image.fromarray((cropped * 255).astype(np.uint8)).resize(size, Image.Resampling.BILINEAR)
+    return np.asarray(resized, dtype=np.float32) / 255.0, float(w) / float(h)
+
+
+def _font_supports_text(font, text):
+    for ch in set(text):
+        if ch.isspace():
+            continue
+        bbox = font.getmask(ch).getbbox()
+        if bbox is None:
+            return False
+    return True
+
+
+@lru_cache(maxsize=256)
+def _render_text_templates(text):
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    if not text or not str(text).strip():
+        return None
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    patterns = []
+    ratios = []
+    for font in _candidate_fonts():
+        if not _font_supports_text(font, text):
+            continue
+        bbox = probe.textbbox((4, 4), text, font=font)
+        width = max(16, bbox[2] + 8)
+        height = max(16, bbox[3] + 8)
+        im = Image.new("L", (width, height), 0)
+        ImageDraw.Draw(im).text((4, 4), text, font=font, fill=255)
+        arr = np.asarray(im)
+        for threshold in (85, 145):
+            norm = _normalize_text_mask(arr >= threshold)
+            if norm is None:
+                continue
+            pat, ratio = norm
+            if any(abs(r - ratio) <= 0.03 and float(np.abs(p - pat).mean()) < 0.025
+                   for p, r in zip(patterns, ratios)):
+                continue
+            patterns.append(pat)
+            ratios.append(ratio)
+    if not patterns:
+        return None
+    return np.stack(patterns), np.asarray(ratios, dtype=np.float32)
+
+
+def _score_against_templates(obs_pat, obs_ratio, patterns, ratios):
+    import numpy as np
+
+    full_l1 = np.abs(patterns - obs_pat).mean(axis=(1, 2))
+    # Split width into 4 strips so close codes differing only at the end get penalized.
+    obs_slices = obs_pat.reshape(obs_pat.shape[0], 4, obs_pat.shape[1] // 4)
+    tpl_slices = patterns.reshape(patterns.shape[0], patterns.shape[1], 4, patterns.shape[2] // 4)
+    slice_l1 = np.abs(tpl_slices - obs_slices).mean(axis=(1, 3)).max(axis=1)
+    ratio_err = np.abs(np.log(np.maximum(ratios, 1e-4) / max(obs_ratio, 1e-4)))
+    combined = 0.55 * full_l1 + 0.45 * slice_l1 + 0.35 * ratio_err
+    best_idx = int(np.argmin(combined))
+    obs_bin = obs_pat >= 0.45
+    tpl_bin = patterns[best_idx] >= 0.45
+    union = int(np.count_nonzero(obs_bin | tpl_bin))
+    iou = float(np.count_nonzero(obs_bin & tpl_bin)) / union if union else 0.0
+    return float(combined[best_idx]), iou
+
+
+def score_expected_candidate(path, box, candidate_strings):
+    """Score how strongly ``box`` matches or contradicts a specific set of strings."""
+    gray = crop(path, box)
+    mask, _ = ink(gray)
+    if int(mask.sum()) < 10:
+        return {"error": 1.0, "iou": 0.0, "matched": False, "contradicted": False}
+    norm = _normalize_text_mask(mask)
+    if norm is None:
+        return {"error": 1.0, "iou": 0.0, "matched": False, "contradicted": False}
+    obs_pat, obs_ratio = norm
+    best = None
+    for text in candidate_strings:
+        rendered = _render_text_templates(text)
+        if rendered is None:
+            continue
+        err, iou = _score_against_templates(obs_pat, obs_ratio, *rendered)
+        if best is None or err < best[0]:
+            best = (err, iou)
+    if best is None:
+        return {"error": 1.0, "iou": 0.0, "matched": False, "contradicted": False}
+    err, iou = best
+    return {
+        "error": round(err, 4),
+        "iou": round(iou, 4),
+        "matched": err <= 0.20 and iou >= 0.52,
+        "contradicted": err >= 0.25 or iou < 0.38,
+    }
+
+
+def match_text_candidates(
+    path,
+    box,
+    candidate_map,
+    *,
+    reject_templates=(),
+    learned_templates=None,
+    max_error=0.17,
+    strong_reject_error=0.25,
+    min_margin=0.03,
+):
+    """Classify a raw screenshot text box against a finite candidate map.
+
+    Returns a dict with ``status`` in ``{"matched", "unknown", "uncertain"}``.
+    Never force-matches out-of-set strings: if the best candidate exceeds
+    ``strong_reject_error`` or has IoU < 0.38, returns ``status="unknown"``.
+    """
+    import numpy as np
+
+    gray = crop(path, box)
+    mask, _ = ink(gray)
+    if int(mask.sum()) < 10:
+        return {"status": "uncertain", "value": None, "reason": "empty_or_unusable", "source": "uncertain"}
+
+    for label, sample_path, sample_box in reject_templates:
+        if not sample_path or not sample_box:
+            continue
+        best_sim = max(
+            similarity(path, sample_path, sample_box,
+                       (box[0] - sample_box[0]) + dx, (box[1] - sample_box[1]) + dy)
+            for dx, dy in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1))
+        )
+        if best_sim >= 0.78:
+            return {
+                "status": "matched",
+                "value": label,
+                "confidence": round(float(best_sim), 4),
+                "margin": 1.0,
+                "source": "live_anchor",
+            }
+
+    norm = _normalize_text_mask(mask)
+    if norm is None:
+        return {"status": "uncertain", "value": None, "reason": "empty_or_unusable", "source": "uncertain"}
+    obs_pat, obs_ratio = norm
+
+    ranked = []
+    for label, texts in candidate_map.items():
+        best_err = None
+        best_iou = 0.0
+        for text in texts:
+            rendered = _render_text_templates(text)
+            if rendered is None:
+                continue
+            err, iou = _score_against_templates(obs_pat, obs_ratio, *rendered)
+            if best_err is None or err < best_err:
+                best_err, best_iou = err, iou
+        if learned_templates and label in learned_templates:
+            for sample_path, sample_box in learned_templates[label]:
+                try:
+                    t_mask, _ = template(sample_path, sample_box)
+                    t_norm = _normalize_text_mask(t_mask)
+                except ValueError:
+                    t_norm = None
+                if t_norm is None:
+                    continue
+                t_pat, t_ratio = t_norm
+                err, iou = _score_against_templates(
+                    obs_pat, obs_ratio,
+                    np.expand_dims(t_pat, 0), np.asarray([t_ratio], dtype=np.float32),
+                )
+                if best_err is None or err < best_err:
+                    best_err, best_iou = err, iou
+        if best_err is not None:
+            ranked.append((best_err, -best_iou, label, best_iou))
+
+    if not ranked:
+        return {"status": "uncertain", "value": None, "reason": "no_templates", "source": "uncertain"}
+
+    ranked.sort()
+    best_err, _, best_label, best_iou = ranked[0]
+    second_err = ranked[1][0] if len(ranked) > 1 else None
+    margin = (second_err - best_err) if second_err is not None else 1.0
+
+    if best_err >= strong_reject_error or best_iou < 0.38:
+        return {
+            "status": "unknown",
+            "value": None,
+            "best_candidate": best_label,
+            "error": round(best_err, 4),
+            "iou": round(best_iou, 4),
+            "margin": round(second_err - best_err if second_err is not None else 0.0, 4),
+            "source": "visual_templates",
+        }
+    if best_err <= max_error and best_iou >= 0.52 and (second_err is None or margin >= min_margin):
+        return {
+            "status": "matched",
+            "value": best_label,
+            "error": round(best_err, 4),
+            "iou": round(best_iou, 4),
+            "margin": round(margin, 4),
+            "source": "visual_templates",
+        }
+    return {
+        "status": "uncertain",
+        "value": None,
+        "best_candidate": best_label,
+        "error": round(best_err, 4),
+        "iou": round(best_iou, 4),
+        "margin": round(second_err - best_err if second_err is not None else 0.0, 4),
+        "source": "uncertain",
+    }

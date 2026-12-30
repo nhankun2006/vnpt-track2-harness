@@ -20,6 +20,19 @@ FAMILY = "d1.duyet-phieu-chi-gui"
 DEFAULT_WORK_DIR = "/tmp/d1_gui"
 _CODE = re.compile(r"[A-Za-z]{2,6}[-_]?\d+")
 _REASON = re.compile(r"[A-Z][A-Z0-9_]*")
+_STATUS_CANDIDATES = {
+    "approved": ("Đã duyệt", "Da duyet", "Approved"),
+    "rejected": ("Từ chối", "Tu choi", "Rejected"),
+    "pending": ("Chờ duyệt", "Cho duyet", "Pending"),
+}
+_STATUS_ALIASES = {
+    "approved": "approved",
+    "da duyet": "approved",
+    "rejected": "rejected",
+    "tu choi": "rejected",
+    "pending": "pending",
+    "cho duyet": "pending",
+}
 
 
 def _session(fn):
@@ -263,8 +276,11 @@ def _locate(gc, path, row, navigation, deadline):
 
 
 def _sheets(root, paths, name):
+    if not paths:
+        return []
+    per_sheet, cols = (4, 2) if len(paths) >= 4 else (2, 1)
     return [item["sheet_path"] for item in tools.build_image_zoom_sheets(
-        paths, root, prefix=name, items_per_sheet=2, cols=1)]
+        paths, root, prefix=name, items_per_sheet=per_sheet, cols=cols)]
 
 
 @_session
@@ -403,6 +419,92 @@ def verify_voucher_amount(path, box):
     return visual.read_amount(path, box, tools.parse_vnd_int)
 
 
+def verify_voucher_status(path, box, *, pending_sample=None, pending_box=None, learned_templates=None):
+    """Verify approved/rejected/pending status independently from the raw screenshot."""
+    reject_tpl = [("pending", pending_sample, pending_box)] if (pending_sample and pending_box) else ()
+    return visual.match_text_candidates(
+        path,
+        box,
+        _STATUS_CANDIDATES,
+        reject_templates=reject_tpl,
+        learned_templates=learned_templates,
+        max_error=0.20,
+        strong_reject_error=0.28,
+        min_margin=0.028,
+    )
+
+
+def verify_voucher_reason(path, box, reason_codes, *, learned_templates=None):
+    """Verify a rejection reason strictly within the policy ``reason_codes`` set."""
+    codes = [c for c in (reason_codes or []) if isinstance(c, str) and c.strip()]
+    if not codes:
+        return {"status": "uncertain", "value": None, "reason": "no_reason_codes", "source": "uncertain"}
+    return visual.match_text_candidates(
+        path,
+        box,
+        {code: (code,) for code in codes},
+        learned_templates=learned_templates,
+        max_error=0.17,
+        strong_reject_error=0.24,
+        min_margin=0.030,
+    )
+
+
+def _normalize_status_reading(raw):
+    if not isinstance(raw, str):
+        return ""
+    return _STATUS_ALIASES.get(tools._norm_key(raw), "")
+
+
+def _field_challenge(root, state, kind, code, path, box, readings):
+    import hashlib
+
+    pixels = visual.crop(path, box)
+    digest = hashlib.sha256(f"{kind}:{code}:".encode() + pixels.tobytes()).hexdigest()[:16]
+    key = f"{kind}-{digest}"
+    entry = state.setdefault("field_evidence", {}).get(key)
+    if entry is None:
+        output = visual.text_crop(path, box, root / f"{key}.png")
+        entry = {"image": output, "code": code, "kind": kind, "box": box}
+        state["field_evidence"][key] = entry
+        return None, (key, kind, output)
+    if key not in readings:
+        return None, (key, kind, entry["image"])
+    if entry["code"] != code or entry["kind"] != kind or entry["box"] != box:
+        raise ValueError("Field evidence must correspond to the requested voucher, kind, and crop")
+    return str(readings[key] or "").strip(), None
+
+
+def _field_requests(root, requests):
+    return {
+        "field_ids": [key for key, _, _ in requests],
+        "field_kinds": {key: kind for key, kind, _ in requests},
+        "field_sheets": _sheets(root, [image for _, _, image in requests], "fields"),
+    }
+
+
+def _record_mismatch(root, state, code, field, expected, observed, screenshot, *, source, detail=None):
+    info = {
+        "code": code,
+        "field": field,
+        "expected": expected,
+        "observed": observed,
+        "source": source,
+        "evidence": str(screenshot),
+    }
+    if detail:
+        info["detail"] = detail
+    state.setdefault("mismatches", {})[code] = info
+    state.pop("field_readback", None)
+    _save(root, state)
+    return {
+        "ok": False,
+        "error": "readback_mismatch",
+        "mismatch": info,
+        "evidence": str(screenshot),
+    }
+
+
 def _confirm_shared_layout(item, shared, reference, decision):
     """Reuse shared candidate IDs only when their geometry agrees across details."""
     anchor = item["identity_box"]
@@ -489,6 +591,7 @@ def resolve_vouchers(decisions, *, reason_codes, layout_fields=None, amount_read
     if state["inflight"] and state["decided"] != plan:
         raise ValueError("Decision plan is locked during an unresolved write")
     state["decided"] = plan
+    state["reason_codes"] = list(reason_codes)
     state["confirmed_layout"] = reference
     _save(work_dir, state)
     return {"ok": True, "decided": len(plan)}
@@ -540,10 +643,11 @@ def _submit(gc, root, state, code, path):
     return result
 
 
-def _apply_readback(root, state, readback, amount_readings=None):
+def _apply_readback(root, state, readback, amount_readings=None, field_readings=None):
     if not isinstance(readback, list) or not all(isinstance(item, dict) for item in readback):
         raise ValueError("Readback must be a list of visible voucher results")
-    evidence, seen, requests = {}, set(), []
+    evidence, seen, amount_reqs, field_reqs = {}, set(), [], []
+    policy_reasons = state.get("reason_codes") or []
     for entry in readback:
         code = entry["code"]
         if code in seen or code not in state["committed"]:
@@ -575,12 +679,97 @@ def _apply_readback(root, state, readback, amount_readings=None):
         fields = [tuple(value) for key, value in item.items() if key.endswith("_box")]
         if len(set(fields)) != len(fields):
             raise ValueError(f"{code}: mark separate regions for the result fields")
+
+        # Independent visual verification of status (live pending anchor + candidate templates).
+        status_check = verify_voucher_status(
+            screenshot,
+            item["status_box"],
+            pending_sample=sample,
+            pending_box=decision["pending_box"],
+        )
+        status_source = status_check.get("source", "visual_templates")
+        if status_check["status"] == "matched":
+            if status_check["value"] != expected_status:
+                return None, [], _record_mismatch(
+                    root, state, code, "status", expected_status, status_check["value"],
+                    screenshot, source=status_source, detail=status_check,
+                )
+        elif status_check["status"] == "unknown":
+            return None, [], _record_mismatch(
+                root, state, code, "status", expected_status, "UNKNOWN",
+                screenshot, source=status_source, detail=status_check,
+            )
+        else:
+            raw_reading, req = _field_challenge(
+                root, state, "status", code, screenshot, item["status_box"], field_readings or {}
+            )
+            if req:
+                field_reqs.append(req)
+                continue
+            observed = _normalize_status_reading(raw_reading)
+            if observed != expected_status:
+                return None, [], _record_mismatch(
+                    root, state, code, "status", expected_status, observed or (raw_reading or "UNKNOWN"),
+                    screenshot, source="blind_crop", detail=status_check,
+                )
+            expected_score = visual.score_expected_candidate(
+                screenshot, item["status_box"], _STATUS_CANDIDATES[expected_status]
+            )
+            if expected_score["contradicted"]:
+                return None, [], _record_mismatch(
+                    root, state, code, "status", expected_status, "UNKNOWN",
+                    screenshot, source="blind_crop_contradicted", detail=expected_score,
+                )
+            status_source = "blind_crop"
+
+        # Independent visual verification of rejection reason against finite policy reason_codes.
+        reason_source = None
+        if expected_status == "rejected":
+            allowed_codes = policy_reasons or [decision["reason"]]
+            reason_check = verify_voucher_reason(screenshot, item["reason_box"], allowed_codes)
+            reason_source = reason_check.get("source", "visual_templates")
+            if reason_check["status"] == "matched":
+                if reason_check["value"] != decision["reason"]:
+                    return None, [], _record_mismatch(
+                        root, state, code, "reason", decision["reason"], reason_check["value"],
+                        screenshot, source=reason_source, detail=reason_check,
+                    )
+            elif reason_check["status"] == "unknown":
+                return None, [], _record_mismatch(
+                    root, state, code, "reason", decision["reason"], "UNKNOWN",
+                    screenshot, source=reason_source, detail=reason_check,
+                )
+            else:
+                raw_reading, req = _field_challenge(
+                    root, state, "reason", code, screenshot, item["reason_box"], field_readings or {}
+                )
+                if req:
+                    field_reqs.append(req)
+                    continue
+                if raw_reading != decision["reason"] or raw_reading not in allowed_codes:
+                    return None, [], _record_mismatch(
+                        root, state, code, "reason", decision["reason"], raw_reading or "UNKNOWN",
+                        screenshot, source="blind_crop", detail=reason_check,
+                    )
+                expected_score = visual.score_expected_candidate(
+                    screenshot, item["reason_box"], (decision["reason"],)
+                )
+                if expected_score["contradicted"]:
+                    return None, [], _record_mismatch(
+                        root, state, code, "reason", decision["reason"], "UNKNOWN",
+                        screenshot, source="blind_crop_contradicted", detail=expected_score,
+                    )
+                reason_source = "blind_crop"
+
         amount_box = item["amount_box"]
         actual = verify_voucher_amount(screenshot, amount_box)
         source = "digit_templates"
         if actual is None:
             if not _same_amount_image(screenshot, amount_box, sample, decision["amount_box"]):
-                raise ValueError(f"{code}: result amount glyphs differ from the inspected voucher")
+                return None, [], _record_mismatch(
+                    root, state, code, "amount", decision["amount"], "GLYPH_CHANGED",
+                    screenshot, source="glyph_compare",
+                )
             if decision["amount_source"] == "digit_templates":
                 actual, source = decision["amount"], "verified_glyphs"
             else:
@@ -588,30 +777,57 @@ def _apply_readback(root, state, readback, amount_readings=None):
                                                     amount_readings or {})
                 source = "blind_crop_and_glyphs"
                 if request:
-                    requests.append(request)
+                    amount_reqs.append(request)
                     continue
         if actual != decision["amount"]:
             raise ValueError(f"{code}: saved amount disagrees with independent screenshot evidence")
-        evidence[code] = {**item, "amount": actual, "amount_source": source}
+        verified_entry = {
+            **item,
+            "amount": actual,
+            "amount_source": source,
+            "status_source": status_source,
+        }
+        if reason_source is not None:
+            verified_entry["reason_source"] = reason_source
+        evidence[code] = verified_entry
+        if "mismatches" in state:
+            state["mismatches"].pop(code, None)
+
     state["verified"].update(evidence)
     state["pending"] = [code for code in state["target"]["rows"] if code not in state["verified"]]
-    if requests:
-        state["amount_readback"] = [item for item in readback if item["code"] not in evidence]
+    pending_entries = [item for item in readback if item["code"] not in evidence]
+    if amount_reqs:
+        state["amount_readback"] = pending_entries
     else:
         state.pop("amount_readback", None)
+    if field_reqs:
+        state["field_readback"] = pending_entries
+    else:
+        state.pop("field_readback", None)
     _save(root, state)
-    return requests
+    return amount_reqs, field_reqs, None
 
 
 def _box_center(box):
     return (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
 
 
+def _detect_footer_pager(path, visible_rows):
+    gray = visual.pixels(path)
+    if visible_rows:
+        bottom = max(box[3] for row in visible_rows for box in row)
+    else:
+        bottom = int(gray.shape[0] * 0.80)
+    footer = gray[min(bottom + 10, gray.shape[0]):]
+    return bool(footer.size and visual.ink(footer)[0].sum() > 120)
+
+
 def _audit_page(path, state, layout):
     """Pair repeated pending and department glyphs anywhere in the screenshot."""
     rows = state["target"]["rows"]
     if not rows:
-        return [], False
+        has_pager = _detect_footer_pager(path, [])
+        return [], False, has_pager
     ref = next(iter(rows.values()))
     sample = ref["sample"]
     dept_box, pending_box = ref["department_box"], ref["pending_box"]
@@ -628,38 +844,33 @@ def _audit_page(path, state, layout):
         pos = _find_text(path, row["sample"], row["code_box"])
         if pos is not None and _locate_row(path, row, require_pending=False):
             known.append((code, pos))
-    if not known or not departments or not layout:
-        return flagged, False
-    # The table must show the same columns. A status field too similar to the
-    # pending sample is uncertain even if it narrowly missed the match cutoff.
-    row = rows[known[0][0]]
-    shift = known[0][1][0] - row["code_box"][0]
-    columns = [row[key][0] + shift for key in ("code_box", "department_box", "pending_box")]
+    if not layout:
+        return flagged, False, _detect_footer_pager(path, [])
+    row_ref = rows[known[0][0]] if known else ref
+    shift = (known[0][1][0] - row_ref["code_box"][0]) if known else 0
+    columns = [row_ref[key][0] + shift for key in ("code_box", "department_box", "pending_box")]
     visible_rows = []
     for fields in layout.values():
         if not all(any(abs(box[0] - x) <= 14 for box in fields.values()) for x in columns):
             continue
         boxes = [min(fields.values(), key=lambda box: abs(box[0] - x)) for x in columns]
         visible_rows.append(boxes)
-    if not visible_rows:
-        return flagged, False
+    has_pager = _detect_footer_pager(path, visible_rows)
+    if not known or not departments or not visible_rows:
+        return flagged, False, has_pager
     for _, x, y in departments:
         if not any(abs(y - pos[1]) <= 11 for _, pos in known):
-            return flagged, False
+            return flagged, False, has_pager
     for _, department, status in visible_rows:
         dept_similarity = visual.similarity(path, sample, dept_box, department[0] - dept_box[0],
                                             department[1] - dept_box[1])
         status_similarity = visual.similarity(path, sample, pending_box, status[0] - pending_box[0],
                                               status[1] - pending_box[1])
         if 0.56 <= dept_similarity < 0.83 or (dept_similarity >= 0.83 and status_similarity >= 0.60):
-            return flagged, False
-    bottom = max(box[3] for row in visible_rows for box in row)
-    # Unexplained controls below the last row could be a pager. Require separate
-    # visual coverage in that case, including pages reached via the pager.
-    footer = visual.pixels(path)[min(bottom + 10, visual.pixels(path).shape[0]):]
-    if footer.size and visual.ink(footer)[0].sum() > 120:
-        return flagged, False
-    return flagged, True
+            return flagged, False, has_pager
+    if has_pager:
+        return flagged, False, True
+    return flagged, True, False
 
 
 def _same_view(before, after):
@@ -669,24 +880,61 @@ def _same_view(before, after):
     return a.shape == b.shape and np.count_nonzero(np.abs(a.astype(np.int16) - b) > 32) <= 120
 
 
+def _audit_passes(audit):
+    return bool(
+        audit
+        and audit.get("pages")
+        and not audit.get("pending_detected")
+        and not audit.get("found")
+        and not audit.get("navigation_interrupted")
+        and audit.get("reached_end")
+        and audit.get("all_known_pages_visited")
+        and not audit.get("has_unresolved_pager")
+        and not audit.get("unresolved_views")
+    )
+
+
+def _audit_coverage(audit):
+    return {
+        "reached_end": bool(audit.get("reached_end")),
+        "all_known_pages_visited": bool(audit.get("all_known_pages_visited")),
+        "has_unresolved_pager": bool(audit.get("has_unresolved_pager")),
+        "navigation_interrupted": bool(audit.get("navigation_interrupted")),
+        "unresolved_views": list(audit.get("unresolved_views", [])),
+        "pending_detected": bool(audit.get("pending_detected") or audit.get("found")),
+    }
+
+
 def _audit_output(audit):
-    result = {"audit_id": audit["id"], "audit_screens": [page["marked"] for page in audit["pages"]]}
-    if audit["found"]:
+    result = {
+        "audit_id": audit["id"],
+        "audit_screens": [page["marked"] for page in audit["pages"]],
+        "coverage": _audit_coverage(audit),
+    }
+    if audit.get("pending_detected") or audit.get("found"):
         result["pending_detected"] = True
+    if audit.get("has_unresolved_pager"):
+        result["has_unresolved_pager"] = True
+    if audit.get("navigation_interrupted"):
+        result["resume_audit"] = True
     return result
 
 
-def _audit(root, state, *, retry=False, next_page=None):
+def _audit(root, state, *, retry=False, next_page=None, deadline_sec=22):
     gc = tools.gui_client(work_dir=root)
     previous = state.get("audit")
-    if previous and next_page is None and not retry:
+    resuming = bool(previous and previous.get("navigation_interrupted") and next_page is None and not retry)
+    if previous and next_page is None and not retry and not resuming:
         return previous
     if next_page is not None and (not previous or not previous["pages"]):
         raise ValueError("Capture an audit screenshot before navigating to another list page")
     serial = state.get("audit_serial", 0) + 1
     state["audit_serial"] = serial
     current = _capture(gc, root, f"audit_{serial}_current")["path"]
-    pages = list(previous["pages"]) if next_page else []
+    pages = [dict(p) for p in previous["pages"]] if (next_page is not None or resuming) else []
+    reached_end = False
+    navigation_interrupted = False
+    next_page_noop = False
     if next_page is not None:
         # Bind the pager click to visible text outside the voucher rows on the
         # latest annotated view. Never replay a row/voucher action during audit.
@@ -700,7 +948,13 @@ def _audit(root, state, *, retry=False, next_page=None):
             raise ValueError("Pager screenshot is stale; capture the current list before clicking")
         pos = _control_on_screen(current, prior["screen"], box, identity=True)
         gc.act(_click(pos), wait_after=0.20, with_grid=False)
-    else:
+        pages[-1]["pager_resolved"] = True
+        after_click = _capture(gc, root, f"audit_{serial}_after_next")["path"]
+        if _same_view(after_click, prior["screen"]):
+            next_page_noop = True
+            reached_end = True
+            pages[-1]["has_pager"] = False
+    elif not resuming:
         if state["committed"]:
             last = next(reversed(state["committed"]))
             decision = state["decided"][last]
@@ -710,33 +964,65 @@ def _audit(root, state, *, retry=False, next_page=None):
             if not is_list and _find_text(current, sample, decision["identity_box"]):
                 _back(gc, state["back"])
         _back(gc, [{"type": "key", "keys": ["Home"]}])
-    started = _capture(gc, root, f"audit_{serial}_0")["path"]
-    paths = [started]
-    reached_end = False
-    nav = state.get("audit_actions") or [{"type": "key", "keys": ["Page_Down"]}] * 7
-    deadline = monotonic() + 22
-    for idx, key in enumerate(nav, 1):
-        if monotonic() >= deadline:
-            break
-        result = gc.act(key, wait_after=0.13, with_grid=False, save_path=root / f"audit_{serial}_{idx}.png")
-        path = result["screenshot_path"]
-        if all(not _same_view(path, seen) for seen in paths):
-            paths.append(path)
-        elif "audit_actions" not in state:
-            reached_end = True
-            break
-        elif idx == len(nav):
-            reached_end = True
+    paths = []
+    if not next_page_noop:
+        started = _capture(gc, root, f"audit_{serial}_0")["path"]
+        paths = [started]
+        nav = state.get("audit_actions") or [{"type": "key", "keys": ["Page_Down"]}] * 7
+        deadline = monotonic() + max(0.0, float(deadline_sec))
+        for idx, key in enumerate(nav, 1):
+            if monotonic() >= deadline:
+                navigation_interrupted = True
+                break
+            result = gc.act(key, wait_after=0.13, with_grid=False, save_path=root / f"audit_{serial}_{idx}.png")
+            path = result["screenshot_path"]
+            if all(not _same_view(path, seen) for seen in paths):
+                paths.append(path)
+            elif "audit_actions" not in state:
+                reached_end = True
+                break
+            elif idx == len(nav):
+                reached_end = True
+        else:
+            if not navigation_interrupted and "audit_actions" not in state:
+                navigation_interrupted = True
     for path in paths:
         if any(_same_view(path, page["screen"]) for page in pages):
             continue
         layout = _layout(root, path, Path(path).stem, listing=True)
-        flags, comparable = _audit_page(path, state, layout["candidates"])
-        pages.append({"screen": path, **layout, "found": bool(flags), "comparable": comparable})
+        flags, comparable, has_pager = _audit_page(path, state, layout["candidates"])
+        pages.append({
+            "screen": path,
+            **layout,
+            "found": bool(flags),
+            "comparable": comparable,
+            "has_pager": has_pager,
+            "pager_resolved": False,
+            "confirmed": False,
+        })
+    has_unresolved_pager = any(page.get("has_pager") and not page.get("pager_resolved") for page in pages)
+    if has_unresolved_pager and not next_page_noop:
+        # Unchanged Page_Down cannot prove end-of-list while a pager control remains.
+        reached_end = False
     found = any(page["found"] for page in pages)
-    enough = len(pages) >= len(state.get("list_screens", []))
-    audit = {"id": f"A{serial}", "pages": pages, "found": found,
-             "pass": bool(not found and reached_end and enough and pages and all(page["comparable"] for page in pages))}
+    unresolved_views = [i for i, page in enumerate(pages) if not page["comparable"] and not page.get("confirmed")]
+    all_known_pages_visited = (
+        len(pages) >= len(state.get("list_screens", []))
+        and not has_unresolved_pager
+        and not navigation_interrupted
+    )
+    audit = {
+        "id": f"A{serial}",
+        "pages": pages,
+        "found": found,
+        "pending_detected": found,
+        "reached_end": reached_end,
+        "all_known_pages_visited": all_known_pages_visited,
+        "has_unresolved_pager": has_unresolved_pager,
+        "navigation_interrupted": navigation_interrupted,
+        "unresolved_views": unresolved_views,
+    }
+    audit["pass"] = _audit_passes(audit)
     state["audit"] = audit
     _save(root, state)
     return audit
@@ -752,15 +1038,21 @@ def _apply_audit(root, state, readback):
         raise ValueError("Read every audit image independently and list its visible target pending vouchers")
     if any(page["pending"] for page in pages):
         audit["found"] = True
+        audit["pending_detected"] = True
         audit["pass"] = False
-    elif readback.get("complete") is True and not audit["found"]:
-        audit["pass"] = True
+    else:
+        for page in audit["pages"]:
+            page["confirmed"] = True
+        audit["unresolved_views"] = []
+        # Never allow complete=True to override incomplete navigation, unresolved pager,
+        # unvisited pages, or detected pending vouchers.
+        audit["pass"] = _audit_passes(audit)
     _save(root, state)
     return audit
 
 
 @_session
-def audit_pending_vouchers(*, readback=None, refresh=False, next_page=None, work_dir=DEFAULT_WORK_DIR):
+def audit_pending_vouchers(*, readback=None, refresh=False, next_page=None, deadline_sec=22, work_dir=DEFAULT_WORK_DIR):
     """Audit fresh list pages. Supply a pager text box only for independent page navigation."""
     state = _load(work_dir)
     if state["inflight"]:
@@ -768,13 +1060,13 @@ def audit_pending_vouchers(*, readback=None, refresh=False, next_page=None, work
     if readback is not None:
         audit = _apply_audit(work_dir, state, readback)
     else:
-        audit = _audit(work_dir, state, retry=refresh, next_page=next_page)
+        audit = _audit(work_dir, state, retry=refresh, next_page=next_page, deadline_sec=deadline_sec)
     return {"audit_complete": True} if audit["pass"] else _audit_output(audit)
 
 
 @_session
 def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=False,
-                               audit_readback=None, amount_readings=None,
+                               audit_readback=None, amount_readings=None, field_readings=None,
                                answer_path="/app/output/answer.json", work_dir=DEFAULT_WORK_DIR):
     """Write anchored vouchers, reconcile fresh list pages, and validate the observed report."""
     started = monotonic()
@@ -834,10 +1126,27 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
             _record_result(shot, work_dir, state, code)
     if readback is None and amount_readings:
         readback = state.get("amount_readback")
+    if readback is None and field_readings:
+        readback = state.get("field_readback")
     if readback is not None:
-        requests = _apply_readback(work_dir, state, readback, amount_readings)
-        if requests:
-            return _amount_requests(work_dir, requests)
+        amount_reqs, field_reqs, mismatch = _apply_readback(
+            work_dir, state, readback, amount_readings, field_readings
+        )
+        if mismatch is not None:
+            return mismatch
+        if amount_reqs or field_reqs:
+            output = {}
+            if amount_reqs:
+                output.update(_amount_requests(work_dir, amount_reqs))
+            if field_reqs:
+                output.update(_field_requests(work_dir, field_reqs))
+            return output
+    if state.get("mismatches"):
+        return {
+            "ok": False,
+            "error": "readback_mismatch",
+            "mismatches": state["mismatches"],
+        }
     remaining = [code for code in state["decided"] if code not in state["committed"]]
     if remaining and not verify_only:
         gc = tools.gui_client(work_dir=work_dir)
@@ -878,10 +1187,11 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
             if any(c not in state["committed"] for c in remaining):
                 path = _back(gc, state["back"])["screenshot_path"]
     if audit_readback is not None:
-        _apply_audit(work_dir, state, audit_readback)
+        audit = _apply_audit(work_dir, state, audit_readback)
     remaining = set(state["target"]["rows"]) - set(state["committed"])
-    audit = None
-    if not remaining:
+    if audit_readback is None:
+        audit = None
+    if not remaining and audit_readback is None:
         if state.get("audit") is None and monotonic() - started > 27:
             return {"resume_audit": True, "pending_verification": state["pending"]}
         audit = _audit(work_dir, state)
