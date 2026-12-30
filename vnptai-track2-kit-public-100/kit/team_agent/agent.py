@@ -24,7 +24,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import d1_gui, d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
+from team_agent import d1_gui, d1_gui_runner, d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
 from team_agent import d5_desktop, oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
@@ -1353,6 +1353,22 @@ class TeamAgent(BaseAgent):
                 if not result.startswith("exit_code: 0\n") or "D6 verified" not in result:
                     raise RuntimeError("D6 verification failed, check last write before retry")
                 return
+            if (route and route.family == "d1.duyet-phieu-chi-gui"
+                    and {"requests", "PIL"}.issubset(self._runtime.libraries)):
+                tool = self._oracle_tool("d1_gui", route, environment, deadline, steps)
+
+                async def read_screen(content):
+                    allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
+                    selected = next((m.strip() for m in allowed if m.strip().endswith("/v-pro")), model)
+                    record = {"oracle_family": route.family, "model": selected}
+                    steps.append(record)
+                    await call_model(record, request_model=selected, temperature=0, max_tokens=1024,
+                                     messages=[{"role": "user", "content": content}])
+                    return record["content"]
+
+                if await d1_gui_runner.run_vision_workflow(instruction, self._runtime.root, tool, read_screen):
+                    return
+                self._save(steps, secret)
             if (route and route.family in d6_gui.FAMILIES | d2_gui.FAMILIES
                     and {"requests", "PIL"}.issubset(self._runtime.libraries)):
                 tool = self._oracle_tool(route.family[:2], route, environment, deadline, steps)

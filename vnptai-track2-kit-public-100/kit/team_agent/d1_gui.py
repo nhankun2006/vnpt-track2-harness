@@ -1276,3 +1276,169 @@ def commit_and_verify_vouchers(*, readback=None, recovery=None, verify_only=Fals
     if not check["valid"]:
         raise RuntimeError(check["errors"])
     return {"ok": True, "verified": len(state["verified"]), "total": report["tong_tien_duyet"]}
+
+
+# ---------------------------------------------------------------------------
+# Fast container helpers for Vision-JSON runner (d1_gui_runner.py)
+# ---------------------------------------------------------------------------
+
+def _make_gui_client(work_dir, base_url=None, token_file=None):
+    kwargs = {"work_dir": work_dir}
+    if base_url:
+        kwargs["base_url"] = base_url
+    if token_file:
+        kwargs["token_file"] = token_file
+    return tools.gui_client(**kwargs)
+
+
+def _normalize_runner_actions(actions):
+    normalized = []
+    for raw in actions:
+        action = dict(raw)
+        if action.get("type") == "key" and "keys" not in action and "key" in action:
+            action["keys"] = tools.normalize_gui_key(action.pop("key"))
+        normalized.append(action)
+    return normalized
+
+
+def _annotate_screen(raw_path, out_path, *, with_grid=True, with_links=True, max_links=60):
+    links_map = {}
+    boxes_for_draw = {}
+    if with_links:
+        detected = tools.detect_gui_links(raw_path, max_links=max_links)
+        h, w = visual.pixels(raw_path).shape
+        all_links = list(detected["header_links"]) + list(detected["table_links"])
+        for i, item in enumerate(all_links, 1):
+            x0, y0, x1, y1 = item["bbox"]
+            box = [max(0, int(x0) - 2), max(0, int(y0) - 2), min(w, int(x1) + 3), min(h, int(y1) + 3)]
+            key = f"L{i}"
+            boxes_for_draw[key] = box
+            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[0], box[1], box[2], box[3]]
+    src_for_links = str(raw_path)
+    if with_grid:
+        tools.overlay_coord_grid(raw_path, out_path, step=100)
+        src_for_links = str(out_path)
+    if boxes_for_draw:
+        visual.annotate(src_for_links, out_path, boxes_for_draw, listing=False)
+    elif not with_grid:
+        Path(out_path).write_bytes(Path(raw_path).read_bytes())
+    return str(out_path), links_map
+
+
+def prepare_gui_screen(
+    actions=None,
+    *,
+    label="screen",
+    with_links=True,
+    with_grid=True,
+    check_scroll=False,
+    zoom_doc=False,
+    wait_after=0.3,
+    work_dir="/tmp/d1_gui_v",
+    base_url=None,
+    token_file=None,
+):
+    """Capture a desktop screenshot (optionally after GUI actions), overlay grid/links, and crop doc zoom."""
+    root = Path(work_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(label))
+    gc = _make_gui_client(root, base_url=base_url, token_file=token_file)
+    raw_path = root / f"{safe_label}.png"
+    if actions:
+        res = gc.act(_normalize_runner_actions(actions), wait_after=wait_after, with_grid=False, save_path=raw_path)
+        viewport_changed = bool(res.get("viewport_changed"))
+    else:
+        gc.screenshot(raw_path, with_grid=False)
+        viewport_changed = True
+    ann_path, links_map = _annotate_screen(
+        raw_path, root / f"{safe_label}_ann.png", with_grid=with_grid, with_links=with_links
+    )
+    scrolled = False
+    bottom_annotated = None
+    doc_source = raw_path
+    if check_scroll:
+        bottom_raw = root / f"{safe_label}_bottom.png"
+        s_res = gc.act({"type": "key", "keys": ["End"]}, wait_after=0.25, with_grid=False, save_path=bottom_raw)
+        if s_res.get("viewport_changed"):
+            scrolled = True
+            bottom_annotated, _ = _annotate_screen(
+                bottom_raw, root / f"{safe_label}_bottom_ann.png", with_grid=with_grid, with_links=False
+            )
+            doc_source = bottom_raw
+        else:
+            bottom_raw.unlink(missing_ok=True)
+    doc_zoom = None
+    if zoom_doc:
+        crops = gc.crop_voucher_regions(
+            doc_source,
+            regions={"doc": (0.05, 0.36, 0.96, 0.96)},
+            scale=1.4,
+            prefix=safe_label,
+        )
+        doc_zoom = crops["doc"]["path"]
+    return {
+        "path": str(raw_path),
+        "annotated": ann_path,
+        "sha256": tools._file_sha256(raw_path),
+        "viewport_changed": viewport_changed,
+        "links": links_map,
+        "scrolled": scrolled,
+        "bottom_annotated": bottom_annotated,
+        "doc_zoom": doc_zoom,
+    }
+
+
+def open_policy_pdf_pages(
+    point,
+    *,
+    scroll_pages=1,
+    work_dir="/tmp/d1_gui_v",
+    base_url=None,
+    token_file=None,
+):
+    """Click a policy PDF link, capture scrolled pages, and close/return to the list view."""
+    root = Path(work_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    gc = _make_gui_client(root, base_url=base_url, token_file=token_file)
+    res = gc.open_pdf(int(point[0]), int(point[1]), scroll_pages=scroll_pages)
+    if res.get("opened_visually"):
+        closed = gc.close_pdf_tab(with_grid=False)
+        if not closed.get("viewport_changed"):
+            gc.act({"type": "key", "keys": ["alt", "Left"]}, wait_after=0.3, with_grid=False)
+    return {
+        "opened_visually": bool(res.get("opened_visually")),
+        "page_paths": list(res.get("page_paths") or []),
+        "warnings": list(res.get("warnings") or []),
+    }
+
+
+def finalize_gui_report(
+    done_map,
+    *,
+    answer_path="/app/output/answer.json",
+    instruction="",
+    work_dir="/tmp/d1_gui_v",
+):
+    """Write and validate /app/output/answer.json from verified voucher outcomes."""
+    approved = {}
+    rejected = {}
+    for code, entry in done_map.items():
+        if entry["decision"] == "approve":
+            approved[code] = int(entry["amount"])
+        elif entry["decision"] == "reject":
+            rejected[code] = str(entry["reason"])
+        else:
+            raise ValueError(f"Invalid decision for {code}: {entry['decision']!r}")
+    empty = not done_map
+    report = tools.voucher_report(approved, rejected, target_codes=done_map.keys(), audited_empty=empty)
+    tools.write_json_checked(answer_path, report)
+    check = tools.validate_d1_output(
+        FAMILY,
+        answer_path,
+        instruction=instruction or tools._original_instruction(),
+        audited_empty=empty,
+    )
+    if not check["valid"]:
+        raise RuntimeError(f"GUI output validation failed: {check['errors']}")
+    print("D1 GUI verified")
+    return {"ok": True, "report": report}

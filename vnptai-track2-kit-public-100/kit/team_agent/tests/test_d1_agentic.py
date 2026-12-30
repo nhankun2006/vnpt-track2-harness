@@ -385,6 +385,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                      patch("team_agent.agent.AsyncOpenAI", return_value=client), \
                      patch("team_agent.agent.TaskRuntime", return_value=runtime), \
                      patch("team_agent.runtime.dependency_archive", return_value=None), \
+                     patch("team_agent.d1_gui_runner.run_vision_workflow", new=AsyncMock(return_value=False)), \
                      patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
                      patch("team_agent.agent.ADVISOR_ENABLED", False):
                     await agent.setup(env)
@@ -548,6 +549,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                      patch("team_agent.agent.AsyncOpenAI", return_value=client), \
                      patch("team_agent.agent.TaskRuntime", return_value=runtime), \
                      patch("team_agent.runtime.dependency_archive", return_value=None), \
+                     patch("team_agent.d1_gui_runner.run_vision_workflow", new=AsyncMock(return_value=False)), \
                      patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
                      patch("team_agent.agent.LLM_RPM", 15), \
                      patch("team_agent.agent.ADVISOR_ENABLED", False):
