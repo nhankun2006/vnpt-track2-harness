@@ -22,7 +22,9 @@ print(d1_resolvers.format_discovery_summary(info))
 Tự động: nhận diện skin (tự probe server nếu `base_url` thiếu `/quan-ly`, `/erp` hay `/admin`), **phân trang 100%** danh mục sản phẩm (tránh lỗi chỉ đọc 50 dòng trang 1), chụp hash `/app/files`, đọc `quy_che_dinh_gia_ban.pdf`, đọc thông báo giá PDF (hoặc tạo crop `top`/`bottom` trong `VIEW_IMAGES` nếu là PNG), lưu `/tmp/d1_snapshot.json`.
 
 ### Bước 2 — Xem ảnh thông báo giá (chỉ khi `DOC_MODE: png_notice`)
-Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES`. Chép đủ `[stt, supplier_sku, raw_value]` (giữ số 0 đầu mã; `raw_value` là số tiền đồng hoặc `"Tăng N%"`/`"Giảm N%"`).
+Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES`. Dùng dict `{"supplier_sku": "...", "raw_value": "..."}` (giữ số 0 đầu mã; `raw_value` là số tiền đồng hoặc `"Tăng N%"`/`"Giảm N%"`).
+
+PDF hoặc bảng trong đề dùng `price_items=None`. Dùng r.snapshot_summary() với import d1_resolvers as r để xem schema. Không chép lại dữ liệu. Gộp bước 3 và 4 cùng execute khi kết quả hợp lệ và không còn nghi vấn. Schema lấy từ đề gốc. Nếu ERP đã xác minh nhưng lỗi file, gọi lại cùng plan với verify_only=True.
 
 ### Bước 3 — Dry-run với tham số quy chế đọc từ PDF (`execute`)
 Không hardcode biên lợi nhuận hay bước làm tròn — truyền đúng các quy tắc vừa đọc từ `POLICY`:
@@ -43,10 +45,9 @@ policy_params = {
     "discontinued_status": "Ngừng kinh doanh",
     "active_promo_status": "Kích hoạt",
 }
-price_items = [
+price_items = None  # PDF hoặc bảng trong đề. Với PNG dùng list[dict] như sau
     # supplier_notice: {"supplier_sku": "...", "raw_value": "Tăng 10%" hoặc "46000"}
     # approved_table:  {"sku": "SP...", "cost": 46000, "price": 56000}
-]
 res = d1_resolvers.resolve_price_updates("/tmp/d1_snapshot.json", price_items, policy_params)
 print(d1_resolvers.format_plan_summary(res))
 assert res["ok"], res["errors"]
@@ -62,7 +63,7 @@ out = d1_resolvers.commit_and_verify_web_task(
     cookie_file="/app/.session",
     answer_path="/app/output/answer.json",
 )
-print(out)
+print(out["verify"])
 ```
 Tự động: ghi lên đúng skin (`/`, `/erp`, `/quan-ly` với `submit_form(..., auto_confirm=True)` hoàn tất xác nhận 2 tầng `xac_nhan=1`), đọc lại **toàn bộ** danh mục để verify từng mã đổi giá lẫn mã ngoài phạm vi giữ nguyên, ghi `/app/output/answer.json`, chạy `d1_tools.validate_d1_output` + kiểm tra `/app/files` không bị sửa.
 

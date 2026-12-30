@@ -9,6 +9,7 @@ and composes these building blocks inside Code Mode (`execute`).
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -500,12 +501,14 @@ class ErpClient:
     ) -> list[dict]:
         items: list[dict] = []
         offset = 0
+        self.last_page_count = 0
         sep = "&" if "?" in path else "?"
         while True:
             page = self.get(f"{path}{sep}{offset_param}={offset}")
             data = page["json"] if page else None
             if not isinstance(data, dict) or items_key not in data:
                 raise RuntimeError(f"Expected JSON object with key {items_key!r} at {path}")
+            self.last_page_count += 1
             batch = data[items_key]
             if not isinstance(batch, list):
                 raise RuntimeError(f"Expected list at {items_key!r} for {path}")
@@ -2202,6 +2205,52 @@ def _is_nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def read_table_records(path: str | Path, *, sheet: str | None = None, delimiter: str = ",") -> list[dict]:
+    """Read UTF-8 CSV or Excel cached values into records keyed by normalized headers."""
+    import csv
+
+    source = Path(path)
+    if source.suffix.lower() == ".csv":
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream, delimiter=delimiter))
+    elif source.suffix.lower() in {".xlsx", ".xlsm"}:
+        from openpyxl import load_workbook
+
+        book = load_workbook(source, read_only=True, data_only=True)
+        try:
+            tab = book[sheet] if sheet else book.active
+            rows = list(tab.values)
+        finally:
+            book.close()
+    else:
+        raise ValueError("Expected CSV, XLSX or XLSM file")
+    if not rows:
+        raise ValueError("Empty table. Check path and sheet.")
+    keys = [re.sub(r"[^a-z0-9]+", "_", _norm_key(str(v or ""))).strip("_") for v in rows[0]]
+    if not all(keys) or len(keys) != len(set(keys)):
+        raise ValueError(f"Missing or duplicate headers: {keys}")
+    records = []
+    for index, row in enumerate(rows[1:], 2):
+        if not any(v is not None and str(v).strip() for v in row):
+            continue
+        if len(row) != len(keys):
+            raise ValueError(f"Row {index}: expected {len(keys)} columns. Check delimiter.")
+        records.append(dict(zip(keys, (v.strip() if isinstance(v, str) else v for v in row))))
+    return records
+
+
+def voucher_report(approved_amounts: dict, rejected: dict) -> dict:
+    """Build a report from visually confirmed voucher codes, amounts and rejection decisions."""
+    amounts = [parse_vnd_int(v) for v in approved_amounts.values()]
+    if any(v < 0 for v in amounts):
+        raise ValueError("Check negative approved amounts against the voucher images")
+    report = {"da_duyet": sorted(approved_amounts), "tu_choi": rejected, "tong_tien_duyet": sum(amounts)}
+    check = validate_d1_answer("d1.duyet-phieu-chi-gui", report)
+    if not check["valid"]:
+        raise ValueError(check["errors"])
+    return report
+
+
 def validate_d1_output(
     family: str,
     answer_path: str | Path = "/app/output/answer.json",
@@ -2211,6 +2260,41 @@ def validate_d1_output(
     before_hashes: dict[str, str] | None = None,
 ) -> dict:
     """Validate D1 ``answer.json`` schema, types and optional ``/app/files`` integrity."""
+    try:
+        data = json.loads(Path(answer_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {"valid": False, "errors": [f"Cannot read answer file {answer_path}: {exc}"],
+                "warnings": [], "summary": {}}
+    return validate_d1_answer(family, data, instruction=instruction, files_dir=files_dir, before_hashes=before_hashes)
+
+
+def _original_instruction() -> str:
+    return base64.urlsafe_b64decode(os.environ.get("TEAM_D1_INSTRUCTION", "")).decode()
+
+
+def answer_keys(family: str, instruction: str = "") -> list[str]:
+    """Read the output contract from the original task, ignoring abbreviated model summaries."""
+    text = _original_instruction() or instruction
+    blocks = re.findall(r"```json\s*(.*?)```", text, re.S | re.I)
+    if blocks:
+        text = blocks[-1]
+    if family == "d1.cap-nhat-gia-hang-loat":
+        return ["da_doi_gia_ban", "giu_gia_ban"]
+    if family == "d1.duyet-phieu-chi-gui":
+        return ["da_duyet", "tu_choi", "tong_tien_duyet"]
+    if family == "d1.dieu-chinh-ton-kho":
+        extras = ["loai_khoi_bien_ban", "tong_gia_tri_chenh_lech"]
+        if any(k in text for k in extras):
+            return ["dieu_chinh", *extras]
+        return ["dieu_chinh"] if "dieu_chinh" in text else []
+    if family == "d1.nhap-kho-theo-giao-hang" and text:
+        return ["chenh_lech", "tu_choi"] + (["tong_gia_tri_nhap"] if "tong_gia_tri_nhap" in text else [])
+    return []
+
+
+def validate_d1_answer(family: str, data: object, *, instruction: str = "",
+                       files_dir=None, before_hashes=None) -> dict:
+    """Same checks before mutation and after file readback."""
     errors: list[str] = []
     warnings: list[str] = []
     summary: dict = {}
@@ -2223,26 +2307,15 @@ def validate_d1_output(
             "summary": {},
         }
 
-    target = Path(answer_path)
-    if not target.is_file():
-        errors.append(f"Missing answer file: {target}")
-        data = None
-    else:
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            errors.append(f"Invalid UTF-8 JSON in {target}: {exc}")
-            data = None
-
-    if data is not None and not isinstance(data, dict):
+    required = set(answer_keys(family, instruction))
+    if isinstance(data, dict) and required and set(data) != required:
+        errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}. Rebuild plan from original instruction.")
+    if not isinstance(data, dict):
         errors.append(f"answer.json root must be a JSON object, got {type(data).__name__}")
         data = None
 
     if data is not None:
         if family == "d1.cap-nhat-gia-hang-loat":
-            required = {"da_doi_gia_ban", "giu_gia_ban"}
-            if set(data) != required:
-                errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}")
             changed = data.get("da_doi_gia_ban")
             kept = data.get("giu_gia_ban")
             if not isinstance(changed, list) or not all(
@@ -2269,7 +2342,7 @@ def validate_d1_output(
                     if not _is_nonempty_str(item["ma_ly_do"]) or "|" in item["ma_ly_do"]:
                         errors.append(f"giu_gia_ban[{idx}].ma_ly_do must be a single non-empty code")
                     kept_skus.append(item["ma_hang"])
-                if isinstance(changed, list):
+                if isinstance(changed, list) and all(isinstance(k, str) for k in changed + kept_skus):
                     overlap = sorted(set(changed) & set(kept_skus))
                     if overlap:
                         errors.append(f"SKUs appear in both da_doi_gia_ban and giu_gia_ban: {overlap}")
@@ -2278,14 +2351,7 @@ def validate_d1_output(
                     summary = {"da_doi_gia_ban": len(changed), "giu_gia_ban": len(kept_skus)}
 
         elif family == "d1.dieu-chinh-ton-kho":
-            extended = bool(instruction and ("loai_khoi_bien_ban" in instruction or "tong_gia_tri_chenh_lech" in instruction))
-            required = {"dieu_chinh"}
-            if extended:
-                required |= {"loai_khoi_bien_ban", "tong_gia_tri_chenh_lech"}
-            if instruction:
-                if set(data) != required:
-                    errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}")
-            else:
+            if not required:
                 allowed = {"dieu_chinh", "loai_khoi_bien_ban", "tong_gia_tri_chenh_lech"}
                 if "dieu_chinh" not in data or set(data) - allowed:
                     errors.append(f"Unexpected keys for stocktake report: {sorted(data)}")
@@ -2305,7 +2371,8 @@ def validate_d1_output(
                         errors.append(f"dieu_chinh[{idx}].ma_hang must be non-empty string")
                     elif item["ma_hang"] in seen_skus:
                         errors.append(f"Duplicate SKU in dieu_chinh: {item['ma_hang']}")
-                    seen_skus.add(item["ma_hang"])
+                    else:
+                        seen_skus.add(item["ma_hang"])
                     if not _is_strict_int(item["so_luong"]) or item["so_luong"] == 0:
                         errors.append(f"dieu_chinh[{idx}].so_luong must be a non-zero integer")
                     if not _is_nonempty_str(item["phan_loai"]) or "|" in item["phan_loai"]:
@@ -2316,12 +2383,17 @@ def validate_d1_output(
                 if not isinstance(rej, list):
                     errors.append("loai_khoi_bien_ban must be a list")
                 else:
+                    seen_rows = set()
                     for idx, item in enumerate(rej, start=1):
                         if not isinstance(item, dict) or set(item) != {"dong", "ma_ly_do"}:
                             errors.append(f"loai_khoi_bien_ban[{idx}] must have exact keys ['dong', 'ma_ly_do']")
                             continue
                         if not _is_strict_int(item["dong"]) or item["dong"] <= 0:
                             errors.append(f"loai_khoi_bien_ban[{idx}].dong must be a positive integer")
+                        elif item["dong"] in seen_rows:
+                            errors.append(f"Duplicate loai_khoi_bien_ban.dong: {item['dong']}")
+                        else:
+                            seen_rows.add(item["dong"])
                         if not _is_nonempty_str(item["ma_ly_do"]) or "|" in item["ma_ly_do"]:
                             errors.append(f"loai_khoi_bien_ban[{idx}].ma_ly_do must be a single non-empty code")
             if "tong_gia_tri_chenh_lech" in data and not _is_strict_int(data["tong_gia_tri_chenh_lech"]):
@@ -2332,14 +2404,7 @@ def validate_d1_output(
             }
 
         elif family == "d1.nhap-kho-theo-giao-hang":
-            include_total = bool(instruction and "tong_gia_tri_nhap" in instruction)
-            required = {"chenh_lech", "tu_choi"}
-            if include_total:
-                required.add("tong_gia_tri_nhap")
-            if instruction:
-                if set(data) != required:
-                    errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}")
-            else:
+            if not required:
                 allowed = {"chenh_lech", "tu_choi", "tong_gia_tri_nhap"}
                 if not {"chenh_lech", "tu_choi"}.issubset(data) or set(data) - allowed:
                     errors.append(f"Unexpected keys for delivery report: {sorted(data)}")
@@ -2392,9 +2457,6 @@ def validate_d1_output(
             }
 
         elif family == "d1.duyet-phieu-chi-gui":
-            required = {"da_duyet", "tu_choi", "tong_tien_duyet"}
-            if set(data) != required:
-                errors.append(f"Expected keys {sorted(required)}, got {sorted(data)}")
             approved = data.get("da_duyet")
             rejected = data.get("tu_choi")
             total = data.get("tong_tien_duyet")
@@ -2410,7 +2472,7 @@ def validate_d1_output(
                         errors.append(f"Invalid voucher code in tu_choi: {code!r}")
                     if not _is_nonempty_str(reason) or "|" in reason:
                         errors.append(f"Invalid reason code for {code!r}: {reason!r} (must be single code without '|')")
-            if isinstance(approved, list) and isinstance(rejected, dict):
+            if isinstance(approved, list) and all(isinstance(x, str) for x in approved) and isinstance(rejected, dict):
                 overlap = sorted(set(approved) & set(rejected))
                 if overlap:
                     errors.append(f"Vouchers appear in both da_duyet and tu_choi: {overlap}")

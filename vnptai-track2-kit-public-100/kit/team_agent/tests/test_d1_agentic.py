@@ -342,6 +342,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                         ("c2", "search_skill", {"name": "d1_cap_nhat_gia_hang_loat"}),
                         ("c3", "execute", {"code": (
                             "import d1_tools\n"
+                            "assert 'quy_che_dinh_gia_ban.pdf' in d1_tools._original_instruction()\n"
                             f"with d1_tools.erp_client({url + '/quan-ly'!r}, {str(cookie_file)!r}) as c:\n"
                             "    res = c.submit_form('/quan-ly/hang-hoa/doi-gia', {'ma':'SP900001','gia_nhap':15000,'gia_ban':19000})\n"
                             "    assert res['confirmed'] and res['committed']\n"
@@ -369,6 +370,11 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db["SP900001"], {"cost": 15000, "price": 19000})
                 sys_prompt = create.await_args_list[0].kwargs["messages"][0]["content"]
                 self.assertIn("[D1 Hybrid Strategy — d1.cap-nhat-gia-hang-loat", sys_prompt)
+                first = create.await_args_list[0].kwargs
+                self.assertEqual(first["tool_choice"], "auto")
+                offered = {tool["function"]["name"] for tool in first["tools"]}
+                self.assertIn("execute", offered)
+                self.assertNotIn("update_plan", offered)
                 traj = json.loads((root / "logs/trajectory.json").read_text(encoding="utf-8"))
                 Trajectory.model_validate(traj)
                 self.assertEqual(traj["steps"][0]["extra"]["oracle_family"], "d1.cap-nhat-gia-hang-loat")
@@ -532,16 +538,12 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 conn = SimpleNamespace(api_key="secret", model_id="mock-model", resolved_base_url="https://example.com")
                 env = LocalTaskEnv()
                 instr = (
-                    "Cập nhật giá nhập và giá bán theo quy_che_dinh_gia_ban.pdf; "
+                    "Cập nhật giá nhập và giá bán của các mặt hàng theo quy_che_dinh_gia_ban.pdf; "
                     "xuất da_doi_gia_ban và giu_gia_ban."
                 )
 
-                # Case 1: Web ERP PDF/inline task -> 5 LLM turns (plan + discover + resolve + commit + final)
+                # Case 1: Web ERP PDF/inline task -> 4 LLM turns (discover + resolve + commit + final)
                 pdf_replies = [
-                    _tool_response("p1", [("c1", "update_plan", {
-                        "goal": "Hybrid price update",
-                        "mini_goals": [{"outcome": "Updated", "done_when": "Verified"}],
-                    })]),
                     _tool_response("p2", [
                         ("c2", "search_skill", {"name": "d1_cap_nhat_gia_hang_loat"}),
                         ("c3", "execute", {"code": (
@@ -566,7 +568,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                         f"cookie_file={str(cookie_file)!r}, answer_path={str(out_json)!r}, files_dir={str(files_dir)!r})\n"
                         "assert out['ok'], out\nprint(out)\n"
                     )})]),
-                    _final_response("p5", "Done in 5 turns."),
+                    _final_response("p5", "Done in 4 turns."),
                 ]
                 ag1 = TeamAgent(logs_dir=root / "logs_pdf")
                 rt1 = TaskRuntime(); rt1.root = tmp + "/rt_pdf"
@@ -580,18 +582,14 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     await ag1.setup(env)
                     await ag1.run(instr, env, AgentContext())
                 t1 = json.loads((root / "logs_pdf/trajectory.json").read_text(encoding="utf-8"))
-                self.assertEqual(len(t1["steps"]), 5)
+                self.assertEqual(len(t1["steps"]), 4)
                 self.assertEqual((products["SP99901"]["cost"], products["SP99901"]["price"]), (25000, 30000))
 
-                # Case 2: Web ERP PNG task -> 6 LLM turns (adds 1 parallel view_image turn)
+                # Case 2: Web ERP PNG task -> 5 LLM turns (adds 1 parallel view_image turn)
                 img_path = files_dir / "thong_bao_gia" / "thong_bao.png"
                 img_path.write_bytes(_png_bytes((255, 255, 255)))
                 products["SP99901"]["cost"], products["SP99901"]["price"] = 20000, 24000
                 png_replies = [
-                    _tool_response("n1", [("c1", "update_plan", {
-                        "goal": "Hybrid PNG price update",
-                        "mini_goals": [{"outcome": "Updated", "done_when": "Verified"}],
-                    })]),
                     _tool_response("n2", [("c2", "execute", {"code": (
                         "import d1_resolvers\n"
                         f"info = d1_resolvers.discover_web_task('d1.cap-nhat-gia-hang-loat', {url!r}, "
@@ -614,7 +612,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                         f"cookie_file={str(cookie_file)!r}, answer_path={str(out_json)!r}, files_dir={str(files_dir)!r})\n"
                         "assert out['ok'], out\nprint(out)\n"
                     )})]),
-                    _final_response("n6", "Done PNG in 6 turns."),
+                    _final_response("n6", "Done PNG in 5 turns."),
                 ]
                 ag2 = TeamAgent(logs_dir=root / "logs_png")
                 rt2 = TaskRuntime(); rt2.root = tmp + "/rt_png"
@@ -628,7 +626,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     await ag2.setup(env)
                     await ag2.run(instr, env, AgentContext())
                 t2 = json.loads((root / "logs_png/trajectory.json").read_text(encoding="utf-8"))
-                self.assertEqual(len(t2["steps"]), 6)
+                self.assertEqual(len(t2["steps"]), 5)
                 self.assertEqual((products["SP99901"]["cost"], products["SP99901"]["price"]), (25000, 30000))
         finally:
             server.shutdown()

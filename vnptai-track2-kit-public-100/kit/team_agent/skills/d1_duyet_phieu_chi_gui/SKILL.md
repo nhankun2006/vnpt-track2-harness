@@ -60,11 +60,9 @@ Xác nhận không còn phiếu nào của phòng mục tiêu ở trạng thái 
 ```python
 import d1_tools
 
-d1_tools.write_json_checked("/app/output/answer.json", {
-    "da_duyet": sorted(approved),
-    "tu_choi": rejected_dict,
-    "tong_tien_duyet": int(total_approved),
-})
+# approved_amounts là dict mã phiếu -> số tiền đã xác nhận trên màn hình
+report = d1_tools.voucher_report(approved_amounts, rejected_dict)
+d1_tools.write_json_checked("/app/output/answer.json", report)
 check = d1_tools.validate_d1_output("d1.duyet-phieu-chi-gui", "/app/output/answer.json")
 assert check["valid"], check
 ```

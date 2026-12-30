@@ -24,6 +24,8 @@ Tự động: nhận diện skin (tự probe server nếu `base_url` thiếu `/q
 ### Bước 2 — Xem ảnh phiếu giao (chỉ khi `DOC_MODE: png_delivery`)
 Gọi `view_image` **song song** cho các path trong `VIEW_IMAGES` (tối đa 4 ảnh/lượt). Lấy cột viết tay **Thực nhận** và **Hỏng** (không lấy cột in sẵn `Số lượng giao`; ô trống/`—` là `0`). Giữ số 0 đầu MST. Nếu vùng nào mờ, xem thêm path tương ứng trong `crop_paths`.
 
+Phiếu PDF dùng `raw_notes=None`. Với PNG, resolver sẽ tra đơn sau khi bạn đọc mã trên ảnh. Dùng r.snapshot_summary() với import d1_resolvers as r để xem schema. Không chép lại dữ liệu. Gộp bước 3 và 4 cùng execute khi kết quả hợp lệ và không còn nghi vấn. Schema lấy từ đề gốc. Nếu ERP đã xác minh nhưng lỗi file, gọi lại cùng plan với verify_only=True.
+
 ### Bước 3 — Dry-run với tham số quy trình đọc từ PDF (`execute`)
 `resolve_delivery_notes` tự gọi `normalize_delivery_notes` (**#53** — nhận cả `{"notes":[...]}`, `[{"notes":[...]}]`, `[...]`), tự fetch các đơn mua `DMH-...` còn thiếu trong snapshot:
 ```python
@@ -37,7 +39,6 @@ policy_params = {
     "supplier_mismatch_code": "SAI_NCC",
     "discrepancy_codes": ["HONG", "GIAO_THUA", "GIAO_THIEU"],  # theo đúng PDF
     "allow_close_order": True,                      # True nếu PDF có mục đóng đơn mua
-    "include_total_value": False,                   # True CHỈ khi đề yêu cầu tong_gia_tri_nhap
 }
 res = d1_resolvers.resolve_delivery_notes("/tmp/d1_snapshot.json", raw_notes, policy_params)
 print(d1_resolvers.format_plan_summary(res))
@@ -53,9 +54,8 @@ out = d1_resolvers.commit_and_verify_web_task(
     "/tmp/d1_plan.json",
     cookie_file="/app/.session",
     answer_path="/app/output/answer.json",
-    instruction=instruction_text,
 )
-print(out)
+print(out["verify"])
 ```
 Tự động: lập phiếu nhập và đóng đơn (nếu cần) trên đúng skin (`/quan-ly` tự xác nhận 2 tầng `xac_nhan=1`), kiểm tra chống ghi trùng `so_phieu_giao`, đọc lại từng đơn mua để xác nhận số đã nhận & trạng thái `Đã đóng`, ghi `/app/output/answer.json` và chạy `d1_tools.validate_d1_output`.
 
