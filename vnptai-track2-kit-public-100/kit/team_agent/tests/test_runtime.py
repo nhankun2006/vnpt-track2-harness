@@ -50,8 +50,8 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 import tools
 from tools import checkpoint
 from oracle_interviews import solve
-from oracle_prices import recognize
-assert recognize("unknown") is None
+import d1_tools
+assert len(d1_tools.D1_FAMILIES) == 4
 assert solve({}, 2) == {}
 assert 'batch_html' in tools.search_skill(name='batch_processing')
 checkpoint('partial', {'rows': 4})
