@@ -187,12 +187,28 @@ class ErpHelperTests(unittest.TestCase):
                     client.submit_form("/quan-ly/validation-err", {"ma": "X"})
                 self.assertIn("Số lượng không hợp lệ", str(ctx2.exception))
 
-                # 5. Paginated HTML and JSON reads
+                # 5. Paginated HTML and JSON reads (including gap synthesis & ignoring unrelated ?m=ncc links)
                 pages = client.get_html_paginated("/quan-ly/hang-hoa")
                 self.assertEqual(len(pages), 2)
                 self.assertEqual(pages[0]["tables"][0]["rows"][0]["Giá bán"], "56000")
                 items = client.get_json_paginated("/api/v1/products")
                 self.assertEqual([x["sku"] for x in items], ["SP1", "SP2", "SP3"])
+
+                gap_html = (
+                    "<a href='/erp?m=ncc'>NCC</a>"
+                    "<div class='trang'><a href='/erp?m=hang-hoa&trang=1'>1</a>"
+                    "<a href='/erp?m=hang-hoa&trang=2'>2</a>"
+                    "<a href='/erp?m=hang-hoa&trang=4'>4</a></div>"
+                )
+                links = d1_tools.extract_pagination_links(gap_html, "http://shop.local:8080/erp?m=hang-hoa")
+                self.assertEqual(
+                    links,
+                    [
+                        "http://shop.local:8080/erp?m=hang-hoa&trang=2",
+                        "http://shop.local:8080/erp?m=hang-hoa&trang=3",
+                        "http://shop.local:8080/erp?m=hang-hoa&trang=4",
+                    ],
+                )
 
             # 6. Bad cookie triggers session expired error
             bad_cookie = Path(tmp) / ".bad_session"
@@ -401,6 +417,117 @@ class GuiHelperAndGuardTests(unittest.TestCase):
             zoom_meta = d1_tools.overlay_coord_grid(shot["path"], work / "zoom.png", step=40, region=(80, 80, 480, 320), scale=2.0)
             self.assertEqual(zoom_meta["size"], [800, 480])
 
+    def test_gui_key_wire_format_cursor_diff_and_hybrid_helpers(self):
+        """Covers #50 real failures: HTTP 400 on raw 'key', cursor diff (~400px), inspect/open_pdf/close_pdf_tab."""
+        # Build a realistic classic screen with a blue link in the header band (y=220..236).
+        base_png = _make_png(color=(255, 255, 255), patch_box=(60, 220, 260, 234), patch_color=(20, 80, 210))
+        cursor_png = _make_png(color=(255, 255, 255), patch_box=(60, 220, 260, 234), patch_color=(20, 80, 210))
+        # Simulate a ~400px (20x20) X11 cursor shift inside the viewport.
+        from PIL import Image, ImageDraw
+        import io
+        ci = Image.open(io.BytesIO(cursor_png)).convert("RGB")
+        ImageDraw.Draw(ci).rectangle((250, 270, 269, 289), fill=(40, 40, 40))
+        buf = io.BytesIO(); ci.save(buf, format="PNG")
+        cursor_png = buf.getvalue()
+
+        pdf_p1 = _make_png(color=(245, 245, 240), patch_box=(120, 80, 1160, 620), patch_color=(220, 220, 210))
+        pdf_p2 = _make_png(color=(245, 245, 240), patch_box=(120, 120, 1160, 650), patch_color=(200, 200, 190))
+
+        state = {"screen": base_png, "actions": [], "page": "list"}
+        expected_auth = "Bearer gui-tok"
+
+        class StrictGuiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != expected_auth:
+                    self.send_response(401); self.end_headers(); return
+                if self.path == "/v1/screenshot":
+                    raw = state["screen"]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(404); self.end_headers()
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != expected_auth:
+                    self.send_response(401); self.end_headers(); return
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                # Mirror live gui.local:8000: reject raw string 'key' with HTTP 400!
+                if payload.get("type") == "key" and ("key" in payload or not isinstance(payload.get("keys"), list)):
+                    self.send_response(400); self.end_headers()
+                    self.wfile.write(b'{"error":"keys list required"}')
+                    return
+                state["actions"].append(payload)
+                if payload.get("type") == "click":
+                    if 60 <= payload["x"] <= 260 and 215 <= payload["y"] <= 240:
+                        state["screen"] = pdf_p1; state["page"] = "pdf1"
+                    else:
+                        state["screen"] = cursor_png
+                elif payload.get("type") == "scroll" and state["page"] == "pdf1":
+                    state["screen"] = pdf_p2; state["page"] = "pdf2"
+                elif payload.get("type") == "key" and payload["keys"] in (["ctrl", "w"], ["alt", "Left"]):
+                    state["screen"] = base_png; state["page"] = "list"
+                self.send_response(200); self.end_headers()
+
+        # Verify normalize_gui_key conversions and rejections
+        self.assertEqual(d1_tools.normalize_gui_key("alt+Left"), ["alt", "Left"])
+        self.assertEqual(d1_tools.normalize_gui_key("ctrl+w"), ["ctrl", "w"])
+        self.assertEqual(d1_tools.normalize_gui_key("enter"), ["Return"])
+        self.assertEqual(d1_tools.normalize_gui_key(["Shift", "Tab"]), ["shift", "Tab"])
+        with self.assertRaises(ValueError):
+            d1_tools.normalize_gui_key("Page_Down|Page_Up")
+        with self.assertRaises(ValueError):
+            d1_tools.normalize_gui_key("BogusKeyName")
+
+        with TemporaryDirectory() as tmp, _ServerFixture(StrictGuiHandler) as srv:
+            tok = Path(tmp) / ".gui_token"
+            tok.write_text("gui-tok", encoding="utf-8")
+            gc = d1_tools.gui_client(srv.url, tok, work_dir=Path(tmp) / "work")
+
+            # 1. inspect_screen detects theme, top zoom, and blue PDF link
+            info = gc.inspect_screen(zoom_top=True, detect_links=True)
+            self.assertEqual(info["theme"], "classic")
+            self.assertTrue(Path(info["top_zoom_path"]).is_file())
+            self.assertTrue(info["blue_links"]["header_links"])
+            lk = info["blue_links"]["header_links"][0]
+
+            # 2. Cursor-only 400px diff must NOT mark viewport_changed=True
+            miss = gc.act({"type": "click", "x": 800, "y": 500}, wait_after=0)
+            self.assertTrue(miss["screen_changed"])
+            self.assertTrue(miss["minor_change"])
+            self.assertFalse(miss["viewport_changed"])
+            self.assertEqual(miss["no_progress_streak"], 1)
+
+            # 3. open_pdf misses cleanly when wrong coords given
+            bad_pdf = gc.open_pdf(800, 500, wait_after=0, scroll_pages=1)
+            self.assertFalse(bad_pdf["opened_visually"])
+            self.assertTrue(bad_pdf["warnings"])
+
+            # 4. open_pdf succeeds at detected blue link and captures 2 pages
+            good_pdf = gc.open_pdf(lk["x"], lk["y"], wait_after=0, scroll_pages=1)
+            self.assertTrue(good_pdf["opened_visually"])
+            self.assertEqual(len(good_pdf["page_paths"]), 2)
+
+            # 5. close_pdf_tab sends valid keys=["ctrl","w"] (no HTTP 400!)
+            closed = gc.close_pdf_tab()
+            self.assertTrue(closed["viewport_changed"])
+            self.assertEqual(closed["method"], "ctrl+w")
+
+            # 6. Raw string key='alt+Left' is normalized to keys=['alt','Left'] automatically
+            gc.act({"type": "key", "key": "alt+Left"}, wait_after=0)
+            self.assertEqual(state["actions"][-1], {"type": "key", "keys": ["alt", "Left"]})
+
+            # 7. crop_voucher_regions produces crisp upscaled crops
+            crops = gc.crop_voucher_regions(scale=1.5)
+            self.assertEqual(set(crops), {"document", "signatures"})
+            self.assertTrue(Path(crops["signatures"]["path"]).is_file())
+
 
 class ValidatorAndIntegrityTests(unittest.TestCase):
     def test_validate_d1_output_all_families_and_integrity(self):
@@ -415,6 +542,9 @@ class ValidatorAndIntegrityTests(unittest.TestCase):
             p = root / "price.json"
             d1_tools.write_json_checked(p, {"da_doi_gia_ban": ["SP123"], "giu_gia_ban": [{"ma_hang": "SP456", "ma_ly_do": "KHONG_GIAM_GIA_BAN"}]})
             self.assertTrue(d1_tools.validate_d1_output("d1.cap-nhat-gia-hang-loat", p, files_dir=files_dir, before_hashes=before)["valid"])
+            # Relaxed non-NCC prefix allowed, NCC-* still rejected
+            d1_tools.write_json_checked(p, {"da_doi_gia_ban": ["MH101"], "giu_gia_ban": []})
+            self.assertTrue(d1_tools.validate_d1_output("d1.cap-nhat-gia-hang-loat", p)["valid"])
             d1_tools.write_json_checked(p, {"da_doi_gia_ban": ["NCC-1"], "giu_gia_ban": []})
             self.assertFalse(d1_tools.validate_d1_output("d1.cap-nhat-gia-hang-loat", p)["valid"])
 
@@ -445,9 +575,11 @@ class ValidatorAndIntegrityTests(unittest.TestCase):
             })
             self.assertFalse(d1_tools.validate_d1_output("d1.nhap-kho-theo-giao-hang", dn)["valid"])
 
-            # 4. duyet-phieu-chi-gui (rejects pipe '|', overlap, bool-as-int)
+            # 4. duyet-phieu-chi-gui (rejects pipe '|', overlap, bool-as-int; accepts alternate prefix like CHI-01)
             v = root / "voucher.json"
             d1_tools.write_json_checked(v, {"da_duyet": ["PC-101"], "tu_choi": {"PC-102": "THIEU_CHU_KY"}, "tong_tien_duyet": 5000000})
+            self.assertTrue(d1_tools.validate_d1_output("d1.duyet-phieu-chi-gui", v)["valid"])
+            d1_tools.write_json_checked(v, {"da_duyet": ["CHI-01"], "tu_choi": {"PC102": "VUOT_HAN_MUC"}, "tong_tien_duyet": 1000})
             self.assertTrue(d1_tools.validate_d1_output("d1.duyet-phieu-chi-gui", v)["valid"])
             d1_tools.write_json_checked(v, {"da_duyet": ["PC-101"], "tu_choi": {"PC-102": "THIEU_CHU_KY|VUOT_HAN_MUC"}, "tong_tien_duyet": True})
             self.assertFalse(d1_tools.validate_d1_output("d1.duyet-phieu-chi-gui", v)["valid"])

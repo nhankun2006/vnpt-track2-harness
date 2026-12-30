@@ -21,7 +21,7 @@ from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories.trajectory import Trajectory
 
-from team_agent import d1_tools
+from team_agent import d1_resolvers, d1_tools
 from team_agent.agent import (
     D1_SKILL_BY_FAMILY,
     SYSTEM,
@@ -114,15 +114,19 @@ class D1ArchitectureTests(unittest.TestCase):
         self.assertNotIn("xac_nhan=1", SYSTEM)
         for family, skill in D1_SKILL_BY_FAMILY.items():
             guidance = _d1_system_guidance(family)
+            self.assertIn(family, guidance)
             self.assertIn(skill, guidance)
             self.assertIn("d1_tools", guidance)
             self.assertIn("validate_d1_output", guidance)
             if family == "d1.duyet-phieu-chi-gui":
                 self.assertIn("/app/.gui_token", guidance)
                 self.assertIn("mark_pdf_opened", guidance)
+                self.assertIn("keys", guidance)
             else:
                 self.assertIn("/app/.session", guidance)
                 self.assertIn("submit_form", guidance)
+                self.assertIn("discover_web_task", guidance)
+                self.assertIn("commit_and_verify_web_task", guidance)
 
     def test_all_d1_skills_present_discoverable_and_loadable_in_code_mode(self):
         self.assertEqual(set(D1_SKILLS), set(D1_SKILL_BY_FAMILY.values()))
@@ -172,6 +176,27 @@ class D1ArchitectureTests(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), "4")
 
         res = run_code_mode("\n".join(examples))
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_all_public_d1_resolver_apis_searchable_and_exposed_in_code_mode(self):
+        examples = []
+        for name, func in inspect.getmembers(d1_resolvers, inspect.isfunction):
+            if name.startswith("_") or func.__module__ != d1_resolvers.__name__:
+                continue
+            with self.subTest(api=name):
+                api = f"d1_resolvers.{name}"
+                self.assertIn(api, [hit["name"] for hit in _search_catalog(api)["results"]])
+                entries = _describe_catalog(api, "python_api")["matches"]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["signature"], api + str(inspect.signature(func, eval_str=True)))
+                self.assertEqual(_describe_catalog(f"tools.d1_resolvers.{name}")["matches"], entries)
+                examples.append(entries[0]["example"])
+        res = run_code_mode(
+            "import d1_resolvers, d1_tools\n"
+            "assert hasattr(tools, 'd1_resolvers')\n"
+            "assert hasattr(d1_tools, 'discover_web_task')\n"
+            + "\n".join(examples)
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
 
 
@@ -238,6 +263,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.prepare(env)
             rt = Path(runtime.root)
             self.assertTrue((rt / "d1_tools.py").is_file())
+            self.assertTrue((rt / "d1_resolvers.py").is_file())
             for legacy in (
                 "oracle_prices.py",
                 "oracle_dieu_chinh_ton_kho.py",
@@ -341,10 +367,11 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(db["SP900001"], {"cost": 15000, "price": 19000})
                 sys_prompt = create.await_args_list[0].kwargs["messages"][0]["content"]
-                self.assertIn("[D1 Harness Strategy — d1.cap-nhat-gia-hang-loat", sys_prompt)
+                self.assertIn("[D1 Hybrid Strategy — d1.cap-nhat-gia-hang-loat", sys_prompt)
                 traj = json.loads((root / "logs/trajectory.json").read_text(encoding="utf-8"))
                 Trajectory.model_validate(traj)
                 self.assertEqual(traj["steps"][0]["extra"]["oracle_family"], "d1.cap-nhat-gia-hang-loat")
+                self.assertLessEqual(len(traj["steps"]), 6)
                 self.assertTrue(d1_tools.validate_d1_output("d1.cap-nhat-gia-hang-loat", out_json)["valid"])
 
                 # Non-D1 prompt receives NO D1 guidance
@@ -368,7 +395,7 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     await agent2.setup(env)
                     await agent2.run("Liệt kê /app/files.", env, AgentContext())
                 non_d1_prompt = create2.await_args_list[0].kwargs["messages"][0]["content"]
-                self.assertNotIn("[D1 Harness Strategy", non_d1_prompt)
+                self.assertNotIn("[D1 Hybrid Strategy", non_d1_prompt)
                 self.assertNotIn("d1_cap_nhat_gia_hang_loat", non_d1_prompt)
         finally:
             server.shutdown()
@@ -417,11 +444,195 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run(instruction, env, AgentContext())
 
             sys_prompt = create.await_args_list[0].kwargs["messages"][0]["content"]
-            self.assertIn("[D1 Harness Strategy — d1.duyet-phieu-chi-gui", sys_prompt)
+            self.assertIn("[D1 Hybrid Strategy — d1.duyet-phieu-chi-gui", sys_prompt)
             self.assertIn("/app/.gui_token", sys_prompt)
             traj = json.loads((root / "logs/trajectory.json").read_text(encoding="utf-8"))
             Trajectory.model_validate(traj)
             self.assertEqual(traj["steps"][0]["extra"]["oracle_family"], "d1.duyet-phieu-chi-gui")
+            self.assertLessEqual(len(traj["steps"]), 12)
+
+    async def test_d1_hybrid_step_budget_web_pdf_web_png_and_gui(self):
+        """Verify end-to-end Hybrid step counts: Web PDF 4 steps, Web PNG 5 steps, GUI <= 12 steps."""
+        from PIL import Image
+        import io
+        from urllib.parse import parse_qs, urlsplit
+
+        # Minimal mock /erp server with 1 target product on page 2.
+        products = {
+            f"SP100{i:02d}": {"cost": 10000, "price": 12000, "sup": "Other", "sc": f"O{i}"}
+            for i in range(1, 12)
+        }
+        products["SP99901"] = {"cost": 20000, "price": 24000, "sup": "NCC Test", "sc": "T1"}
+        keys = list(products.keys())
+
+        class ErpHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                qs = parse_qs(parsed.query)
+                pg = int(qs.get("trang", ["1"])[0])
+                chunk = keys[(pg - 1) * 10:pg * 10]
+                rows = "".join(
+                    f"<tr><td>{s}</td><td>N</td><td>c</td><td>G</td><td>NCC-1 - {products[s]['sup']}</td>"
+                    f"<td>{products[s]['sc']}</td><td><span title='Đang bán'>DB</span></td>"
+                    f"<td><input name='GN[{s}]' value='{products[s]['cost']}'></td>"
+                    f"<td><input name='GB[{s}]' value='{products[s]['price']}'></td></tr>"
+                    for s in chunk
+                )
+                body = (
+                    f"<span class='dem'>{len(keys)}</span>"
+                    "<table><tr><th>M</th><th>T</th><th>D</th><th>N</th><th>NCC</th><th>MNCC</th><th>TT</th><th>GN</th><th>GB</th></tr>"
+                    + rows + "</table>"
+                    "<div class='trang'><a href='/erp?m=hang-hoa&trang=1'>1</a><a href='/erp?m=hang-hoa&trang=2'>2</a></div>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
+                for k, v in form.items():
+                    if k.startswith("GN[") and k.endswith("]"):
+                        products[k[3:-1]]["cost"] = int(v)
+                    elif k.startswith("GB[") and k.endswith("]"):
+                        products[k[3:-1]]["price"] = int(v)
+                self.send_response(303)
+                self.send_header("Location", "/erp?m=hang-hoa")
+                self.end_headers()
+
+        def _png_bytes(color):
+            im = Image.new("RGB", (640, 480), color)
+            b = io.BytesIO(); im.save(b, format="PNG")
+            return b.getvalue()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ErpHandler)
+        url = f"http://127.0.0.1:{server.server_address[1]}/erp"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                files_dir = root / "files"
+                (files_dir / "thong_bao_gia").mkdir(parents=True)
+                from pypdf import PdfWriter
+                writer = PdfWriter(); writer.add_blank_page(612, 792)
+                with (files_dir / "quy_che_dinh_gia_ban.pdf").open("wb") as f:
+                    writer.write(f)
+                cookie_file = root / ".session"
+                cookie_file.write_text("session=hybrid-test", encoding="utf-8")
+                out_json = root / "answer.json"
+                snap_path = root / "snap.json"
+                plan_path = root / "plan.json"
+                conn = SimpleNamespace(api_key="secret", model_id="mock-model", resolved_base_url="https://example.com")
+                env = LocalTaskEnv()
+                instr = (
+                    "Cập nhật giá nhập và giá bán theo quy_che_dinh_gia_ban.pdf; "
+                    "xuất da_doi_gia_ban và giu_gia_ban."
+                )
+
+                # Case 1: Web ERP PDF/inline task -> 5 LLM turns (plan + discover + resolve + commit + final)
+                pdf_replies = [
+                    _tool_response("p1", [("c1", "update_plan", {
+                        "goal": "Hybrid price update",
+                        "mini_goals": [{"outcome": "Updated", "done_when": "Verified"}],
+                    })]),
+                    _tool_response("p2", [
+                        ("c2", "search_skill", {"name": "d1_cap_nhat_gia_hang_loat"}),
+                        ("c3", "execute", {"code": (
+                            "import d1_resolvers\n"
+                            f"info = d1_resolvers.discover_web_task('d1.cap-nhat-gia-hang-loat', {url!r}, "
+                            f"cookie_file={str(cookie_file)!r}, files_dir={str(files_dir)!r}, "
+                            f"snapshot_path={str(snap_path)!r}, work_dir={str(root / 'work1')!r})\n"
+                            "print(d1_resolvers.format_discovery_summary(info))\n"
+                        )}),
+                    ]),
+                    _tool_response("p3", [("c4", "execute", {"code": (
+                        "import d1_resolvers\n"
+                        f"res = d1_resolvers.resolve_price_updates({str(snap_path)!r}, "
+                        "[{'supplier_sku':'T1','raw_value':'25000'}], "
+                        "{'mode':'supplier_notice','supplier':'NCC Test','margins':{'G':20},'rounding_step':1000,'exception_order':['KHONG_GIAM_GIA_BAN']}, "
+                        f"plan_path={str(plan_path)!r}, cookie_file={str(cookie_file)!r})\n"
+                        "assert res['ok'], res\nprint(res)\n"
+                    )})]),
+                    _tool_response("p4", [("c5", "execute", {"code": (
+                        "import d1_resolvers\n"
+                        f"out = d1_resolvers.commit_and_verify_web_task({str(plan_path)!r}, "
+                        f"cookie_file={str(cookie_file)!r}, answer_path={str(out_json)!r}, files_dir={str(files_dir)!r})\n"
+                        "assert out['ok'], out\nprint(out)\n"
+                    )})]),
+                    _final_response("p5", "Done in 5 turns."),
+                ]
+                ag1 = TeamAgent(logs_dir=root / "logs_pdf")
+                rt1 = TaskRuntime(); rt1.root = tmp + "/rt_pdf"
+                cl1 = AsyncMock(side_effect=pdf_replies)
+                with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: conn)), \
+                     patch("team_agent.agent.AsyncOpenAI", return_value=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cl1)), close=AsyncMock())), \
+                     patch("team_agent.agent.TaskRuntime", return_value=rt1), \
+                     patch("team_agent.runtime.dependency_archive", return_value=None), \
+                     patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
+                     patch("team_agent.agent.ADVISOR_ENABLED", False):
+                    await ag1.setup(env)
+                    await ag1.run(instr, env, AgentContext())
+                t1 = json.loads((root / "logs_pdf/trajectory.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(t1["steps"]), 5)
+                self.assertEqual((products["SP99901"]["cost"], products["SP99901"]["price"]), (25000, 30000))
+
+                # Case 2: Web ERP PNG task -> 6 LLM turns (adds 1 parallel view_image turn)
+                img_path = files_dir / "thong_bao_gia" / "thong_bao.png"
+                img_path.write_bytes(_png_bytes((255, 255, 255)))
+                products["SP99901"]["cost"], products["SP99901"]["price"] = 20000, 24000
+                png_replies = [
+                    _tool_response("n1", [("c1", "update_plan", {
+                        "goal": "Hybrid PNG price update",
+                        "mini_goals": [{"outcome": "Updated", "done_when": "Verified"}],
+                    })]),
+                    _tool_response("n2", [("c2", "execute", {"code": (
+                        "import d1_resolvers\n"
+                        f"info = d1_resolvers.discover_web_task('d1.cap-nhat-gia-hang-loat', {url!r}, "
+                        f"cookie_file={str(cookie_file)!r}, files_dir={str(files_dir)!r}, "
+                        f"snapshot_path={str(snap_path)!r}, work_dir={str(root / 'work2')!r})\n"
+                        "print(d1_resolvers.format_discovery_summary(info))\n"
+                    )})]),
+                    _tool_response("n3", [("c3", "view_image", {"path": str(img_path)})]),
+                    _tool_response("n4", [("c4", "execute", {"code": (
+                        "import d1_resolvers\n"
+                        f"res = d1_resolvers.resolve_price_updates({str(snap_path)!r}, "
+                        "[{'supplier_sku':'T1','raw_value':'25000'}], "
+                        "{'mode':'supplier_notice','supplier':'NCC Test','margins':{'G':20},'rounding_step':1000,'exception_order':['KHONG_GIAM_GIA_BAN']}, "
+                        f"plan_path={str(plan_path)!r}, cookie_file={str(cookie_file)!r})\n"
+                        "assert res['ok'], res\nprint(res)\n"
+                    )})]),
+                    _tool_response("n5", [("c5", "execute", {"code": (
+                        "import d1_resolvers\n"
+                        f"out = d1_resolvers.commit_and_verify_web_task({str(plan_path)!r}, "
+                        f"cookie_file={str(cookie_file)!r}, answer_path={str(out_json)!r}, files_dir={str(files_dir)!r})\n"
+                        "assert out['ok'], out\nprint(out)\n"
+                    )})]),
+                    _final_response("n6", "Done PNG in 6 turns."),
+                ]
+                ag2 = TeamAgent(logs_dir=root / "logs_png")
+                rt2 = TaskRuntime(); rt2.root = tmp + "/rt_png"
+                cl2 = AsyncMock(side_effect=png_replies)
+                with patch.object(TeamAgent, "model_connection", new_callable=lambda: property(lambda _: conn)), \
+                     patch("team_agent.agent.AsyncOpenAI", return_value=SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cl2)), close=AsyncMock())), \
+                     patch("team_agent.agent.TaskRuntime", return_value=rt2), \
+                     patch("team_agent.runtime.dependency_archive", return_value=None), \
+                     patch("team_agent.agent.LLM_REQUEST_INTERVAL", 0), \
+                     patch("team_agent.agent.ADVISOR_ENABLED", False):
+                    await ag2.setup(env)
+                    await ag2.run(instr, env, AgentContext())
+                t2 = json.loads((root / "logs_png/trajectory.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(t2["steps"]), 6)
+                self.assertEqual((products["SP99901"]["cost"], products["SP99901"]["price"]), (25000, 30000))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
 
 
 if __name__ == "__main__":
