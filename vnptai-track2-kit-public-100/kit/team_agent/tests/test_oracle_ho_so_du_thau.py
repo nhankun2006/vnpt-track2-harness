@@ -15,4 +15,7 @@ class TenderTest(unittest.TestCase):
         self.assertEqual(report["trung_lap"], [["a", "z"]])
         self.assertEqual(report["het_han"], [])
         self.assertEqual(select(dict(rules, days=11), {"z": doc})[1]["het_han"], ["HDTT"])
+        ordered = dict(rules, names={"BCTC": "b", "HDTT": "a"})
+        self.assertEqual(select(ordered, {"a": doc, "b": dict(doc, code="BCTC", audited=True)})[1]["hop_le"],
+                         ["BCTC", "HDTT"])
         self.assertIsNone(identify("thư mời thầu trong hộp thư"))

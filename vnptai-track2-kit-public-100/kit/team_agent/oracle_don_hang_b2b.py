@@ -6,7 +6,7 @@ import re
 
 FAMILY = "d5.don-hang-b2b"
 MARKERS = ("gia_lech", "khong_nhan", "bang_gia.xlsx")
-LIBS = ("requests", "bs4", "openpyxl")
+LIBS = ("PIL", "requests", "bs4", "openpyxl")
 PROMPT = """Mỗi ảnh là một tài liệu (có thể gồm nhiều trang). Dùng đúng một trong các dạng:
 Cập nhật nhóm giá {"groups":{"KH-...":"Đại lý hoặc Dự án hoặc Lẻ"}} chỉ dòng ✓.
 Phiếu giá {"sku":"...", "dealer":giá đại lý, "project":giá dự án} chỉ bảng hiện hành.
@@ -55,9 +55,19 @@ def collect(site, instruction, pages):
                 m["changes"] = list(csv.DictReader(data.decode("utf-8-sig").splitlines()))
             else:
                 m["index"] = len(pages)
-                scan(data, m["attachment"], pages)
+                scan(data, m["attachment"], pages, checked=True)
     require(mails)
     return day, catalog, customers, deliveries, mails, "Tổng cộng:" in instruction
+
+
+def canonical(catalog, sku):
+    if sku in catalog:
+        return sku
+    matches = [key for key, item in catalog.items()
+               if item["name"].casefold() == str(sku).strip().casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    raise KeyError(sku)
 
 
 def plan(context, records):
@@ -73,15 +83,15 @@ def plan(context, records):
                 for customer in customers.values():
                     customer[1] = row["groups"].get(customer[0], customer[1])
             elif "sell" in row and type(row["sell"]) is bool:
-                catalog[row["sku"]]["sell"] = row["sell"]
+                catalog[canonical(catalog, row["sku"])]["sell"] = row["sell"]
             else:
-                catalog[row["sku"]]["prices"].update({"Đại lý": row["dealer"], "Dự án": row["project"]})
+                catalog[canonical(catalog, row["sku"])]["prices"].update(
+                    {"Đại lý": row["dealer"], "Dự án": row["project"]})
             continue
         body = m["body"]
-        lines = row.get("lines", [])
+        lines = [[canonical(catalog, sku), qty, suggested] for sku, qty, suggested in row.get("lines", [])]
         for qty, name in re.findall(r"(?m)^-\s*(\d+)\s+\S+\s+(.+)$", body):
-            sku, = [k for k, item in catalog.items() if item["name"].casefold() == name.strip().casefold()]
-            lines.append([sku, int(qty), None])
+            lines.append([canonical(catalog, name.strip()), int(qty), None])
         if lines:
             orders[email] = dict(lines=lines, changes=[], ref=(m["attachment"] or "").split(".")[0],
                                  quote="chưa chốt" in body or "chưa đặt" in body)
