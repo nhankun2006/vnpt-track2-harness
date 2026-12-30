@@ -1301,24 +1301,165 @@ def _normalize_runner_actions(actions):
     return normalized
 
 
-def _annotate_screen(raw_path, out_path, *, with_grid=True, with_links=True, with_controls=False, max_links=60):
+def _detect_doc_red_ink(image_path):
+    """Count stroke-like red ink pixels inside a cropped voucher attachment image."""
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        arr = np.asarray(img.convert("RGB"), dtype=np.int16)
+    h, w = arr.shape[:2]
+    y0, y1 = int(h * 0.05), max(int(h * 0.05) + 1, int(h * 0.95))
+    x0, x1 = int(w * 0.05), max(int(w * 0.05) + 1, int(w * 0.95))
+    inner = arr[y0:y1, x0:x1]
+    r = inner[:, :, 0]
+    g = inner[:, :, 1]
+    b = inner[:, :, 2]
+    mask = (r > 145) & (g < 105) & (b < 105) & ((r - np.maximum(g, b)) > 45)
+    # Exclude solid-filled red buttons using a sliding 20x20 density filter (> 0.72)
+    # dilated across the button perimeter so grid-misaligned edges are also removed.
+    win = 20
+    mh, mw = mask.shape
+    if mh >= win and mw >= win:
+        integral = np.pad(mask.astype(np.int32), ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+        win_sums = (
+            integral[win:, win:]
+            - integral[:-win, win:]
+            - integral[win:, :-win]
+            + integral[:-win, :-win]
+        )
+        solid_starts = win_sums > int(win * win * 0.72)
+        if solid_starts.any():
+            # Mark every pixel covered by any solid 20x20 window plus a 10px edge margin.
+            diff = np.zeros((mh + 1, mw + 1), dtype=np.int32)
+            ys, xs = np.nonzero(solid_starts)
+            y_lo = np.maximum(0, ys - 10)
+            y_hi = np.minimum(mh, ys + win + 10)
+            x_lo = np.maximum(0, xs - 10)
+            x_hi = np.minimum(mw, xs + win + 10)
+            np.add.at(diff, (y_lo, x_lo), 1)
+            np.add.at(diff, (y_lo, x_hi), -1)
+            np.add.at(diff, (y_hi, x_lo), -1)
+            np.add.at(diff, (y_hi, x_hi), 1)
+            solid_cover = diff.cumsum(axis=0).cumsum(axis=1)[:mh, :mw] > 0
+            mask = mask & ~solid_cover
+    red_ink_px = int(mask.sum())
+    if red_ink_px >= 250:
+        stamp_like = True
+    elif red_ink_px < 25:
+        stamp_like = False
+    else:
+        stamp_like = None
+    return {"red_ink_px": red_ink_px, "stamp_like": stamp_like}
+
+
+def _has_browser_chrome(image_path):
+    """Detect whether a 1280x720 screenshot includes a Chromium toolbar/address bar."""
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(image_path) as img:
+        arr = np.asarray(img.convert("RGB"), dtype=np.int16)
+    h, w = arr.shape[:2]
+    if h < 200 or w < 800:
+        return False
+    top_px = arr[10, 10]
+    side_px = arr[400, 10]
+    differs_from_edge = (
+        not np.array_equal(top_px, side_px)
+        or abs(int(top_px.mean()) - int(side_px.mean())) > 5
+    )
+    addr_light = float(arr[50:74, 220:min(1000, w)].mean()) > 190.0
+    sep_max = max(
+        float(np.abs(arr[y, 50:min(1230, w)] - arr[y - 1, 50:min(1230, w)]).mean())
+        for y in range(75, 92)
+    )
+    return bool(differs_from_edge and addr_light and sep_max > 8.0)
+
+
+def _dedupe_table_row_links(items):
+    """Collapse multi-column blue cells in repeating table rows down to the leftmost cell."""
+    if not items:
+        return []
+    indexed = []
+    for idx, item in enumerate(items):
+        x0, y0, x1, y1 = item["bbox"]
+        cy = (int(y0) + int(y1)) / 2.0
+        indexed.append((idx, int(x0), cy, item))
+
+    # Cluster items with cy >= 150 into horizontal rows (|cy - row_cy| <= 10).
+    rows = []
+    for entry in sorted((e for e in indexed if e[2] >= 150.0), key=lambda e: e[2]):
+        _, _, cy, _ = entry
+        for row in rows:
+            if abs(cy - row["cy"]) <= 10.0:
+                row["entries"].append(entry)
+                row["cy"] = sum(e[2] for e in row["entries"]) / len(row["entries"])
+                break
+        else:
+            rows.append({"cy": cy, "entries": [entry]})
+
+    if len(rows) < 2:
+        return list(items)
+
+    left_xs = [min(row["entries"], key=lambda e: e[1])[1] for row in rows]
+    # Any leftmost x0 appearing across >= 2 distinct rows within +-25px marks a repeating table column.
+    repeating_cols = []
+    for x in left_xs:
+        if sum(1 for other in left_xs if abs(other - x) <= 25) >= 2:
+            if not any(abs(c - x) <= 25 for c in repeating_cols):
+                repeating_cols.append(x)
+
+    if not repeating_cols:
+        return list(items)
+
+    drop_indices = set()
+    for row in rows:
+        leftmost = min(row["entries"], key=lambda e: e[1])
+        if any(abs(leftmost[1] - col_x) <= 25 for col_x in repeating_cols):
+            for idx, _, _, _ in row["entries"]:
+                if idx != leftmost[0]:
+                    drop_indices.add(idx)
+
+    return [item for idx, item in enumerate(items) if idx not in drop_indices]
+
+
+def _annotate_screen(
+    raw_path,
+    out_path,
+    *,
+    with_grid=True,
+    with_links=True,
+    with_controls=False,
+    dedupe_rows=False,
+    max_links=30,
+):
     links_map = {}
     boxes_for_draw = {}
     if with_links:
-        detected = tools.detect_gui_links(raw_path, max_links=max_links)
+        scan_limit = max(max_links, 90 if dedupe_rows else max_links)
+        detected = tools.detect_gui_links(raw_path, max_links=scan_limit)
         h, w = visual.pixels(raw_path).shape
         all_links = list(detected["header_links"]) + list(detected["table_links"])
+        if _has_browser_chrome(raw_path):
+            all_links = [
+                item for item in all_links
+                if (int(item["bbox"][1]) + int(item["bbox"][3])) / 2.0 >= 86.0
+            ]
+        if dedupe_rows:
+            all_links = _dedupe_table_row_links(all_links)
+        all_links = all_links[:max_links]
         for i, item in enumerate(all_links, 1):
             x0, y0, x1, y1 = item["bbox"]
             box = [max(0, int(x0) - 2), max(0, int(y0) - 2), min(w, int(x1) + 3), min(h, int(y1) + 3)]
             key = f"L{i}"
             boxes_for_draw[key] = box
-            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[0], box[1], box[2], box[3]]
+            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2]
     if with_controls:
         controls = visual.detect_form_controls(raw_path)
         for key, box in controls.items():
             boxes_for_draw[key] = box
-            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[0], box[1], box[2], box[3]]
+            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2]
     src_for_links = str(raw_path)
     if with_grid:
         tools.overlay_coord_grid(raw_path, out_path, step=100)
@@ -1337,10 +1478,12 @@ def prepare_gui_screen(
     with_links=True,
     with_controls=False,
     with_grid=True,
+    dedupe_rows=False,
     check_scroll=False,
     zoom_doc=False,
     compare_to=None,
     wait_after=0.3,
+    max_links=30,
     work_dir="/tmp/d1_gui_v",
     base_url=None,
     token_file=None,
@@ -1358,16 +1501,33 @@ def prepare_gui_screen(
         gc.screenshot(raw_path, with_grid=False)
         viewport_changed = True
     same_view = None
-    if compare_to and Path(compare_to).is_file():
-        same_view = not bool(tools.compare_images(compare_to, raw_path)["viewport_changed"])
+    if compare_to:
+        refs = [compare_to] if isinstance(compare_to, (str, Path)) else list(compare_to)
+        existing = [r for r in refs if r and Path(r).is_file()]
+        if existing:
+            same_view = any(
+                not bool(
+                    tools.compare_images(
+                        ref,
+                        raw_path,
+                        viewport_box=(0, 92, 1280, 685),
+                        min_changed_px=12000,
+                        min_changed_ratio=0.015,
+                    )["viewport_changed"]
+                )
+                for ref in existing
+            )
     ann_path, links_map = _annotate_screen(
         raw_path,
         root / f"{safe_label}_ann.png",
         with_grid=with_grid,
         with_links=with_links,
         with_controls=with_controls,
+        dedupe_rows=dedupe_rows,
+        max_links=max_links,
     )
     scrolled = False
+    bottom_path = None
     bottom_annotated = None
     bottom_links = {}
     doc_source = raw_path
@@ -1376,17 +1536,21 @@ def prepare_gui_screen(
         s_res = gc.act({"type": "key", "keys": ["End"]}, wait_after=0.25, with_grid=False, save_path=bottom_raw)
         if s_res.get("viewport_changed"):
             scrolled = True
+            bottom_path = str(bottom_raw)
             bottom_annotated, bottom_links = _annotate_screen(
                 bottom_raw,
                 root / f"{safe_label}_bottom_ann.png",
                 with_grid=with_grid,
                 with_links=with_links,
                 with_controls=with_controls,
+                dedupe_rows=dedupe_rows,
+                max_links=max_links,
             )
             doc_source = bottom_raw
         else:
             bottom_raw.unlink(missing_ok=True)
     doc_zoom = None
+    doc_red_ink = None
     if zoom_doc:
         crops = gc.crop_voucher_regions(
             doc_source,
@@ -1395,6 +1559,7 @@ def prepare_gui_screen(
             prefix=safe_label,
         )
         doc_zoom = crops["doc"]["path"]
+        doc_red_ink = _detect_doc_red_ink(doc_zoom)
     return {
         "path": str(raw_path),
         "annotated": ann_path,
@@ -1403,9 +1568,11 @@ def prepare_gui_screen(
         "same_view": same_view,
         "links": links_map,
         "scrolled": scrolled,
+        "bottom_path": bottom_path,
         "bottom_annotated": bottom_annotated,
         "bottom_links": bottom_links,
         "doc_zoom": doc_zoom,
+        "doc_red_ink": doc_red_ink,
     }
 
 
