@@ -97,7 +97,15 @@ def _matches(screen, shape, roi, approximate):
     for idx in indices:
         y, x = ys[idx] + y0, xs[idx] + x0
         votes += screen[y:y + ah, x:x + aw]
-    yy, xx = np.nonzero(votes >= len(indices) - (2 if approximate else 0))
+    bg_ys, bg_xs = np.nonzero(~shape)
+    bg_count = min(6 if approximate else 12, len(bg_ys))
+    if bg_count:
+        bg_indices = np.linspace(0, len(bg_ys) - 1, bg_count, dtype=int)
+        for idx in bg_indices:
+            y, x = bg_ys[idx] + y0, bg_xs[idx] + x0
+            votes += ~screen[y:y + ah, x:x + aw]
+    need = len(indices) + bg_count - (3 if approximate else 0)
+    yy, xx = np.nonzero(votes >= need)
     # Solid backgrounds and common short fragments do not provide useful anchors.
     if len(xx) > 3200:
         return []

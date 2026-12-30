@@ -101,6 +101,19 @@ def discover_gui_task(*, policy_link=None, policy_evidence=None, pages_read=None
             raise RuntimeError("Policy tab did not close; inspect the screen")
         state["policy_read"] = True
         _save(work_dir, state)
+    elif policy_evidence is not None and state["policy_read"] and not list_navigation and state["list_screens"]:
+        idx = len(state["list_screens"]) - 1
+        screen_path = state["list_screens"][idx]
+        grid_path = work_dir / f"list_{idx}_grid.png"
+        marked_path = work_dir / f"list_{idx}_candidates.png"
+        layout_map = state["list_layouts"][idx] if idx < len(state.get("list_layouts", [])) else {}
+        return {"screen": screen_path,
+                "grid": str(grid_path) if grid_path.is_file() else screen_path,
+                "list_index": idx,
+                "marked": str(marked_path) if marked_path.is_file() else screen_path,
+                "policy_links": list(state.get("policy_links", {})),
+                "rows": {rid: list(cols) for rid, cols in layout_map.items()},
+                "department": state["target"]["department"]}
     if policy_link is not None and not state["policy_read"]:
         if not state["pages"]:
             if isinstance(policy_link, str):
@@ -200,7 +213,8 @@ def _roster(state, roster):
     if roster.get("complete") is not True:
         raise ValueError("Inspect every list page and supply all visible pending target vouchers")
     page_counts = roster.get("page_counts")
-    actual_counts = Counter(row["list_index"] for row in rows)
+    default_index = len(state["list_screens"]) - 1 if state["list_screens"] else 0
+    actual_counts = Counter(row.get("list_index", default_index) for row in rows)
     if page_counts is not None and (
         not isinstance(page_counts, list) or len(page_counts) != len(state["list_screens"])
         or any(type(n) is not int or n < 0 or actual_counts[i] != n for i, n in enumerate(page_counts))
@@ -210,14 +224,21 @@ def _roster(state, roster):
     if any(not _CODE.fullmatch(code) for code in codes) or len({c.casefold() for c in codes}) != len(codes):
         raise ValueError("Roster has invalid or duplicate voucher codes")
     target = {}
+    links_cache: dict[str, list[list[int]]] = {}
     for entry in rows:
         row = dict(entry)
         code = row["code"]
         if row.get("status", "pending") != "pending" or tools._norm_key(row.get("department", department)) != tools._norm_key(department):
             raise ValueError(f"{code} is outside the target pending department")
-        index = row["list_index"]
+        index = row.get("list_index", default_index)
+        row["list_index"] = index
         if type(index) is not int or not 0 <= index < len(state["list_screens"]):
-            raise ValueError(f"{code}: invalid list screenshot index")
+            last_page = max(0, len(state["list_screens"]) - 1)
+            raise ValueError(
+                f"{code}: invalid list screenshot index {index!r} "
+                f"(list_index is the screenshot PAGE index 0..{last_page}, NOT the row number; "
+                "use list_index=0 for all rows on list_0.png)"
+            )
         sample = state["list_screens"][index]
         if "row_id" in row:
             available = state["list_layouts"][index]
@@ -238,7 +259,32 @@ def _roster(state, roster):
                                    roi=(x - 6, y - 6, right + 6, bottom + 6),
                                    expand=False, approximate=True):
                     raise ValueError(f"{code}: {key} does not match the learned pending target row")
-        link_box = row.get("link_box", row["code_box"])
+        if "link_box" in row:
+            link_box = row["link_box"]
+        else:
+            code_box = row["code_box"]
+            if sample not in links_cache:
+                links_cache[sample] = _links(sample)
+            sample_links = links_cache[sample]
+            code_is_link = any(
+                code_box[0] < b[2] and b[0] < code_box[2] and code_box[1] < b[3] and b[1] < code_box[3]
+                for b in sample_links
+            )
+            link_box = code_box
+            if not code_is_link:
+                code_cy = (code_box[1] + code_box[3]) / 2
+                same_row = [
+                    b for b in sample_links
+                    if abs(((b[1] + b[3]) / 2) - code_cy) <= 18 and abs(b[1] - code_box[1]) <= 20
+                ]
+                for cand in sorted(same_row, key=lambda b: b[2], reverse=True):
+                    try:
+                        visual.template(sample, cand)
+                    except ValueError:
+                        continue
+                    row["link_box"] = cand
+                    link_box = cand
+                    break
         visual.template(sample, link_box)
         row["click"] = center = row.get("click", [(link_box[0] + link_box[2]) // 2, (link_box[1] + link_box[3]) // 2])
         if (len(center) != 2 or any(type(n) is not int for n in center)
@@ -359,6 +405,12 @@ def collect_voucher_evidence(roster=None, *, back_actions=None, seek_actions=Non
         detail = gc.act(_click(point), wait_after=0.24, with_grid=True, save_path=work_dir / f"{code}_detail.png")
         if not detail["viewport_changed"]:
             return {"missing_detail": code, "grid": detail["grid_path"]}
+        if _locate_row(detail["screenshot_path"], row) is not None:
+            return {
+                "missing_detail": code,
+                "reason": "Click stayed on the list view; supply link_box for the clickable detail link/button column on this row",
+                "grid": detail["grid_path"],
+            }
         crops = gc.crop_voucher_regions(detail["screenshot_path"], regions=regions or {
             "amount": (0.04, 0.10, 0.96, 0.52),
             "signatures_and_seal": (0.04, 0.44, 0.96, 0.96),

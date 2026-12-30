@@ -14,7 +14,7 @@ print(g.discover_gui_task())
 
 Xem `marked` một lần để đọc danh sách, phòng ban, trạng thái và link quy chế. Gọi `g.discover_gui_task(policy_link="L1")` với ID của **đúng link quy chế**. Khi thiếu ID, xem `grid` và truyền điểm `[x,y]` trên link. Xem mọi `policy_pages` song song. Nếu còn đoạn PDF chưa thấy, gọi `discover_gui_task(policy_scroll={"type":"scroll","x":x,"y":y,"dy":5})` dựa trên ảnh. Nếu PDF mở cùng tab, dùng `pdf_back=[{"type":"key","keys":["alt","Left"]}]`.
 
-Đếm và xác định mọi phiếu mục tiêu đang chờ duyệt, kể cả khi có trang/cuộn tiếp. Kết quả `discover_gui_task()` trả sẵn `rows` (`R1..Rn` → `C1..Ck`); **không gọi `g.mark_pdf_opened()` trực tiếp**, luôn xác nhận PDF bằng `g.discover_gui_task(policy_evidence=..., pages_read=N)`. Khi danh sách sau khi đóng PDF giống ảnh đầu, gộp xác nhận quy chế và thu thập phiếu cùng execute. Nếu khác, xem danh sách mới, dùng đúng `list_index` và ID mới. Ví dụ cấu trúc danh sách:
+Đếm và xác định mọi phiếu mục tiêu đang chờ duyệt, kể cả khi có trang/cuộn tiếp. Kết quả `discover_gui_task()` trả sẵn `rows` (`R1..Rn` → `C1..Ck`); **không gọi `g.mark_pdf_opened()` trực tiếp**, luôn xác nhận PDF bằng `g.discover_gui_task(policy_evidence=..., pages_read=N)`. `list_index` là chỉ số **trang ảnh danh sách** (`0` cho mọi dòng trên `list_0.png`, không phải số dòng); nếu nút mở chi tiết là cột riêng (`Xem`/`Chi tiết`), truyền thêm `link_box` trong `columns`. Khi danh sách sau khi đóng PDF giống ảnh đầu, gộp xác nhận quy chế và thu thập phiếu cùng execute. Nếu khác, xem danh sách mới, dùng đúng `list_index` và ID mới. Ví dụ cấu trúc danh sách:
 
 ```python
 import d1_gui as g

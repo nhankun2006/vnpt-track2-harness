@@ -979,3 +979,114 @@ class VoucherWorkflowTests(unittest.TestCase):
                 }
                 with self.assertRaisesRegex(ValueError, "unknown row_id 'L14'.*available rows"):
                     gui.collect_voucher_evidence(bad_roster, **opts)
+
+    def test_visual_find_ignores_dark_sidebar_solid_region(self):
+        from team_agent import d1_visual as visual
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dark_sidebar.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+            draw.text((260, 360), "PC-4441", fill="#2563eb")
+            draw.text((260, 405), "PC-4442", fill="#2563eb")
+            im.save(path)
+            code_box = box(260, 360, "PC-4441")
+            hit = visual.find(path, path, code_box)
+            self.assertIsNotNone(hit)
+            self.assertLessEqual(abs(hit[0] - code_box[0]), 2)
+            self.assertLessEqual(abs(hit[1] - code_box[1]), 2)
+
+    def test_list_index_defaults_idempotent_discover_and_auto_link_box(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            desk = ScreenshotDesktop(root)
+            opts = {"work_dir": root}
+            with patch.object(tools, "gui_client", return_value=desk):
+                gui.discover_gui_task(
+                    instruction="Hãy xử lý **tất cả phiếu chi của Funding** đang chờ duyệt.", **opts
+                )
+                gui.discover_gui_task(policy_link=[100, 100], **opts)
+                first_list = gui.discover_gui_task(policy_evidence="MISSING_STAMP", pages_read=1, **opts)
+                repeat_list = gui.discover_gui_task(policy_evidence="MISSING_STAMP", pages_read=1, **opts)
+                self.assertEqual(repeat_list["list_index"], first_list["list_index"])
+                self.assertEqual(repeat_list["screen"], first_list["screen"])
+
+                # Wrong list_index=1 for row 2 on a 1-page list gives clear PAGE index guidance.
+                bad_page_roster = {
+                    "department": "Funding",
+                    "complete": True,
+                    "rows": [
+                        dict(code="PC-101", department="Funding", status="pending", list_index=0,
+                             code_box=box(30, 135, "PC-101"), department_box=box(140, 135, "Funding"),
+                             pending_box=box(260, 135, "Pending")),
+                        dict(code="PC-202", department="Funding", status="pending", list_index=1,
+                             code_box=box(30, 200, "PC-202"), department_box=box(140, 200, "Funding"),
+                             pending_box=box(260, 200, "Pending")),
+                    ],
+                }
+                with self.assertRaisesRegex(ValueError, "PAGE index 0..0, NOT the row number"):
+                    gui.collect_voucher_evidence(bad_page_roster, **opts)
+
+                # Separate blue "Xem chi tiet" link on same row is auto-selected when code_box is plain black text.
+                list_path = root / "separate_link.png"
+                im = Image.new("RGB", (1280, 720), "white")
+                draw = ImageDraw.Draw(im)
+                draw.text((260, 180), "PC-4508", fill="#111827")
+                draw.text((420, 180), "Funding", fill="#111827")
+                draw.text((580, 180), "Pending", fill="#111827")
+                draw.text((760, 180), "Xem chi tiet", fill="#1d4ed8")
+                im.save(list_path)
+                state = gui._load(root)
+                state["list_screens"] = [str(list_path)]
+                state["list_layouts"] = [{}]
+                state["policy_read"] = True
+                gui._save(root, state)
+                resolved = gui._roster(state, {
+                    "department": "Funding",
+                    "complete": True,
+                    "rows": [dict(
+                        code="PC-4508",
+                        department="Funding",
+                        status="pending",
+                        code_box=box(260, 180, "PC-4508"),
+                        department_box=box(420, 180, "Funding"),
+                        pending_box=box(580, 180, "Pending"),
+                    )],
+                })
+                row_info = resolved["rows"]["PC-4508"]
+                self.assertEqual(row_info["list_index"], 0)
+                self.assertIn("link_box", row_info)
+                self.assertGreater(row_info["click"][0], 740)
+
+                # Clicking a non-link cell that keeps the list row on screen returns missing_detail.
+                class StayOnListDesktop(ScreenshotDesktop):
+                    def act(self, action, *, wait_after=0.1, with_grid=False, save_path=None):
+                        self.actions.append(action)
+                        target_path = Path(save_path or (self.root / "stay.png"))
+                        self.screenshot(target_path, with_grid=with_grid)
+                        return {"viewport_changed": True, "screenshot_path": str(target_path),
+                                "grid_path": str(target_path)}
+
+                stay_root = Path(tmp) / "stay"
+                stay_root.mkdir()
+                stay_desk = StayOnListDesktop(stay_root)
+                stay_opts = {"work_dir": stay_root}
+                with patch.object(tools, "gui_client", return_value=stay_desk):
+                    gui.discover_gui_task(
+                        instruction="Hãy xử lý **tất cả phiếu chi của Funding** đang chờ duyệt.", **stay_opts
+                    )
+                    gui.discover_gui_task(policy_link=[100, 100], **stay_opts)
+                    gui.discover_gui_task(policy_evidence="MISSING_STAMP", pages_read=1, **stay_opts)
+                    res = gui.collect_voucher_evidence({
+                        "department": "Funding",
+                        "complete": True,
+                        "rows": [dict(
+                            code="PC-101", department="Funding", status="pending",
+                            code_box=box(30, 135, "PC-101"),
+                            department_box=box(140, 135, "Funding"),
+                            pending_box=box(260, 135, "Pending"),
+                        )],
+                    }, **stay_opts)
+                    self.assertEqual(res["missing_detail"], "PC-101")
+                    self.assertIn("stayed on the list view", res["reason"])
