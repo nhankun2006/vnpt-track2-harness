@@ -8,6 +8,12 @@ import tempfile
 import uuid
 
 PACKAGE = Path(__file__).resolve().parent
+D1_SKILLS = (
+    "d1_cap_nhat_gia_hang_loat",
+    "d1_dieu_chinh_ton_kho",
+    "d1_nhap_kho_theo_giao_hang",
+    "d1_duyet_phieu_chi_gui",
+)
 D3_SKILLS = (
     "d3_don_thu_muc_chung",
     "d3_khoi_phuc_sao_luu",
@@ -15,7 +21,7 @@ D3_SKILLS = (
     "d3_ra_soat_du_lieu_ca_nhan",
     "d3_sua_cau_hinh",
 )
-SKILLS = ("table_manipulate", "batch_processing", *D3_SKILLS)
+SKILLS = ("table_manipulate", "batch_processing", *D1_SKILLS, *D3_SKILLS)
 IMPORTS = ("openpyxl", "numpy", "pandas", "PIL", "requests", "bs4", "pypdf")
 
 
@@ -50,14 +56,13 @@ class TaskRuntime:
                                  "oracle_ho_so_du_thau.py",
                                  "oracle_tra_cuu_bao_hanh.py",
                                  "d5_web.py", "oracle_doi_chieu_ba_ben.py",
-                                 "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
-                                 "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
-                                 "document_viewer.py", "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py",
+                                 "receipt_files.py",
+                                 "document_viewer.py", "oracle_doi_chieu_nhap_kho.py",
                                  "oracle_cong_theo_thang.py", "oracle_tach_thanh_dong.py",
                                  "oracle_max_theo_nhom.py", "oracle_dien_gia_tri.py",
                                  "oracle_bang_cong_luong.py", "oracle_duyet_thanh_toan_ncc.py",
                                  "oracle_duyet_chi_quy.py", "oracle_duyet_don_nghi_phep.py",
-                                 "d3_tools.py", "d3_batches.py"):
+                                 "d1_tools.py", "d3_tools.py", "d3_batches.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
                     tar.add(PACKAGE / "skills" / name / "SKILL.md", arcname=f"{name}.md")

@@ -24,14 +24,13 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import d3_batches, d3_tools, oracle_d5
+from team_agent import d1_tools, d3_batches, d3_tools, oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
 from team_agent import oracle_duyet_thanh_toan_ncc
 from team_agent import oracle_max_theo_nhom, oracle_tach_thanh_dong
-from team_agent import oracle_dieu_chinh_ton_kho, oracle_duyet_phieu_chi_gui as vouchers
-from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle_prices, oracle_sales
+from team_agent import oracle_interviews, oracle_sales
 from team_agent import oracle_doi_chieu_nhap_kho as receipts
 from team_agent.guidance import feedback
 from team_agent import oracle_tra_danh_sach as purchases, oracle_trich_cong_van as letters
@@ -139,6 +138,15 @@ TOOLS = [
 
 CORE_TOOLS = frozenset({'update_plan', 'search', 'describe', 'search_skill', 'execute', 'view_image'})
 
+
+_D1_EXAMPLES = {
+    "parse_vnd_int": "import d1_tools\nprint(d1_tools.parse_vnd_int('46.000 đ'))",
+    "detect_confirm_form": "import d1_tools\nprint(d1_tools.detect_confirm_form('<title>Xác nhận thao tác</title><form method=\"post\"><input type=\"hidden\" name=\"xac_nhan\" value=\"1\"></form>'))",
+    "clean_count_rows": "import d1_tools\nprint(d1_tools.clean_count_rows([['STT','Mã hàng','Số đếm','Ghi chú'], [1,'SP-1',10,'']]))",
+    "normalize_delivery_notes": "import d1_tools\nprint(d1_tools.normalize_delivery_notes([{'notes':[{'ref':'PG-1','vendor':'A','tax':'01','final':False,'lines':[['DMH-1','M1',5,0]]}]}]))",
+    "validate_d1_output": "import d1_tools\nprint(callable(d1_tools.validate_d1_output))",
+    "gui_click": "import d1_tools\nprint(d1_tools.gui_click([100, 200]))",
+}
 
 _D3_EXAMPLES = {
     "inventory_files": "import d3_tools, tempfile\nwith tempfile.TemporaryDirectory() as d:\n    print(d3_tools.inventory_files(d))",
@@ -254,6 +262,26 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
          'description': 'Skill for extracting, cleaning, joining and analyzing tables using JSON and pandas DataFrames. Kỹ năng xử lý bảng dữ liệu.',
          'read_with': {'tool': 'search_skill', 'arguments': {'name': 'table_manipulate'}},
          'python_api': "tools.search_skill(name='table_manipulate')", 'example': examples['search_skill']},
+        {'kind': 'skill', 'name': 'd1_cap_nhat_gia_hang_loat',
+         'description': 'D1 skill: cập nhật giá nhập và giá bán hàng loạt trên ERP (/, /erp, /quan-ly), quy chế định giá bán, xác nhận 2 bước xac_nhan=1 và verify toàn danh mục.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd1_cap_nhat_gia_hang_loat'}},
+         'python_api': "tools.search_skill(name='d1_cap_nhat_gia_hang_loat')",
+         'example': "print(tools.search_skill(name='d1_cap_nhat_gia_hang_loat')[:200])"},
+        {'kind': 'skill', 'name': 'd1_dieu_chinh_ton_kho',
+         'description': 'D1 skill: điều chỉnh tồn kho biên bản kiểm kê (PDF/PNG viết tay), định mức hao hụt, hàng giữ hộ, mốc ngày kiểm kê, xác nhận 2 bước xac_nhan=1.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd1_dieu_chinh_ton_kho'}},
+         'python_api': "tools.search_skill(name='d1_dieu_chinh_ton_kho')",
+         'example': "print(tools.search_skill(name='d1_dieu_chinh_ton_kho')[:200])"},
+        {'kind': 'skill', 'name': 'd1_nhap_kho_theo_giao_hang',
+         'description': 'D1 skill: nhập kho theo phiếu giao hàng (PDF/PNG viết tay), đối chiếu đơn mua DMH, SAI_NCC, hàng hỏng/thừa/thiếu, đóng đơn và xác nhận 2 bước xac_nhan=1.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd1_nhap_kho_theo_giao_hang'}},
+         'python_api': "tools.search_skill(name='d1_nhap_kho_theo_giao_hang')",
+         'example': "print(tools.search_skill(name='d1_nhap_kho_theo_giao_hang')[:200])"},
+        {'kind': 'skill', 'name': 'd1_duyet_phieu_chi_gui',
+         'description': 'D1 skill: duyệt phiếu chi trên desktop GUI 1280x720, lưới tọa độ, kiểm chứng mở PDF quy chế, so sánh thay đổi màn hình và repetition guard.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd1_duyet_phieu_chi_gui'}},
+         'python_api': "tools.search_skill(name='d1_duyet_phieu_chi_gui')",
+         'example': "print(tools.search_skill(name='d1_duyet_phieu_chi_gui')[:200])"},
         {'kind': 'skill', 'name': 'd3_don_thu_muc_chung',
          'description': 'D3 skill: dọn thư mục chung (/app/chia_se/), lọc trùng SHA-256, ngày phê duyệt, niêm phong, dự thảo, mốc chốt DA_CHOT và sao chép vào da_sap_xep.',
          'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd3_don_thu_muc_chung'}},
@@ -280,7 +308,18 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
          'python_api': "tools.search_skill(name='d3_sua_cau_hinh')",
          'example': "print(tools.search_skill(name='d3_sua_cau_hinh')[:200])"},
     ])
-    # Derive signatures from the same module shipped to Code Mode.
+    # Derive signatures from the same modules shipped to Code Mode.
+    for name, func in inspect.getmembers(d1_tools, inspect.isfunction):
+        if name.startswith("_") or func.__module__ != d1_tools.__name__:
+            continue
+        api = f"d1_tools.{name}"
+        catalog.append({
+            "kind": "python_api", "name": api,
+            "signature": f"{api}{inspect.signature(func, eval_str=True)}",
+            "description": inspect.getdoc(func) or name,
+            "example": _D1_EXAMPLES.get(name, f"import d1_tools, inspect\nprint(inspect.signature({api}))"),
+            "usage": "Inside execute via import d1_tools or tools.d1.",
+        })
     for name, func in inspect.getmembers(d3_tools, inspect.isfunction):
         if name.startswith("_") or func.__module__ != d3_tools.__name__:
             continue
@@ -323,10 +362,13 @@ def _search_catalog(query: str) -> dict:
                 score += inverse_frequency * frequency * (k1 + 1) / (frequency + k1 * (1 - b + b * len(document) / average_length))
         if score:
             ranked.append((score, entry))
-    # A broad single keyword should surface general tools before D3-specific helpers.
+    # A broad single keyword should surface general tools before domain-specific helpers.
     # Keep all matches, and use normal BM25 ranking for targeted searches.
     ranked.sort(key=lambda item: -item[0])
-    if len(tokens) == 1 and ranked and ranked[0][1]["name"].startswith("d3_tools.") and "d3" not in tokens:
+    if len(tokens) == 1 and ranked and (
+        (ranked[0][1]["name"].startswith("d3_tools.") and "d3" not in tokens)
+        or (ranked[0][1]["name"].startswith("d1_tools.") and "d1" not in tokens)
+    ):
         for i, (_, entry) in enumerate(ranked[:12]):
             if entry["kind"] == "tool":
                 ranked.insert(0, ranked.pop(i))
@@ -348,6 +390,8 @@ def _describe_catalog(name: str, kind: str | None = None) -> dict:
     if kind not in (None, 'tool', 'python_api', 'skill'):
         raise ValueError('kind must be tool, python_api or skill')
     name = name.removeprefix('tools.')
+    if name.startswith("d1."):
+        name = "d1_tools." + name.removeprefix("d1.")
     if name.startswith("d3."):
         name = "d3_tools." + name.removeprefix("d3.")
     matches = [entry for entry in _catalog_entries() if entry['name'] == name and (kind is None or entry['kind'] == kind)]
@@ -699,6 +743,47 @@ def _oracle_code(instruction):
     return None
 
 
+D1_SKILL_BY_FAMILY = {
+    "d1.cap-nhat-gia-hang-loat": "d1_cap_nhat_gia_hang_loat",
+    "d1.dieu-chinh-ton-kho": "d1_dieu_chinh_ton_kho",
+    "d1.nhap-kho-theo-giao-hang": "d1_nhap_kho_theo_giao_hang",
+    "d1.duyet-phieu-chi-gui": "d1_duyet_phieu_chi_gui",
+}
+
+
+def _d1_system_guidance(family: str) -> str:
+    """Compact Layer-1 guidance injected ONLY for D1 tasks (no bloat for other domains)."""
+    skill = D1_SKILL_BY_FAMILY[family]
+    if family == "d1.duyet-phieu-chi-gui":
+        return (
+            f"\n[D1 Harness Strategy — {family} | Mode: Desktop GUI /app/.gui_token]\n"
+            "1. Keep update_plan ultra-brief (1 concise goal, 2-3 short mini-goals; no verbose TODO list).\n"
+            f"2. Load skill first: search_skill(name='{skill}') (or tools.search_skill(name='{skill}')).\n"
+            "3. Use `import d1_tools` (`tools.d1`): call `gc = d1_tools.gui_client(work_dir='/tmp/d1_gui')` "
+            "and `gc.screenshot(with_grid=True)` so you can read exact pixel coordinates via `view_image`.\n"
+            "4. NEVER invent voucher rules before opening and reading EVERY page of the policy PDF; "
+            "call `gc.mark_pdf_opened(evidence, pages_read=...)` after reading it and `gc.require_pdf_opened()` before deciding.\n"
+            "5. Always check `viewport_changed` and `warnings` after each `gc.act(...)`. If a click produces no change "
+            "or `REPETITION_GUARD`/`NO_PROGRESS_GUARD` fires, change strategy immediately (zoom grid crop or keyboard nav).\n"
+            "6. Never pass pipe-delimited enum strings ('a|b') as an action or reason code. "
+            "Touch ONLY vouchers of the target department, verify each saved status on screen, re-check the filtered list, "
+            f"then write `/app/output/answer.json` and run `d1_tools.validate_d1_output('{family}', '/app/output/answer.json')`."
+        )
+    return (
+        f"\n[D1 Harness Strategy — {family} | Mode: Web ERP /app/.session]\n"
+        "1. Keep update_plan ultra-brief (1 concise goal, 2-3 short mini-goals; no verbose TODO list).\n"
+        f"2. Load skill first: search_skill(name='{skill}') (can pair with initial execute discovery or tools.search_skill(name='{skill}')).\n"
+        "3. Follow strict side-effect discipline: Read-All -> Compute & Cross-Check in Code Mode -> Write/Submit Once -> Verify Post-State -> Write & Validate answer.json.\n"
+        "4. Use `import d1_tools` (`tools.d1`): `snapshot_hashes('/app/files')` (checkpoint it), `read_pdf_text`, "
+        "`erp_client(base_url, '/app/.session')` whose `submit_form(..., auto_confirm=True)` handles `/quan-ly` 2-step confirmation (`xac_nhan=1`) and detects stuck/error pages.\n"
+        "5. For scanned/handwritten PNG documents, zoom/crop regions with `prepare_document_views(...)` or `crop_image_regions(...)` "
+        "and inspect via `view_image`; never guess small text or handwriting. Use `clean_count_rows` / `normalize_delivery_notes` to validate extracted tables.\n"
+        "6. Never touch out-of-scope products, warehouses or purchase orders, and never print `/app/.session`. "
+        "Always re-read server state after writing, then run `d1_tools.write_json_checked` and "
+        f"`d1_tools.validate_d1_output('{family}', '/app/output/answer.json', ...)` with `verify_files_untouched`."
+    )
+
+
 D3_SKILL_BY_FAMILY = {
     "d3.don-thu-muc-chung": "d3_don_thu_muc_chung",
     "d3.khoi-phuc-sao-luu": "d3_khoi_phuc_sao_luu",
@@ -898,19 +983,19 @@ class TeamAgent(BaseAgent):
         except Exception as exc:
             return f"Tool failed ({type(exc).__name__}): {exc}", None
 
-    async def _vouchers(self, dept, environment, deadline, steps, call_model, family, module=vouchers):
-        review = module.Review(dept) if module is vouchers else module.Review()
+    async def _run_d5_desktop(self, environment, deadline, steps, call_model, family, module):
+        review = module.Review()
         actions = []
         for _ in range(MAX_STEPS):
             if deadline - time.monotonic() < 2:
                 break
             report = review.report() if actions is None else None
-            code = f"from oracle_duyet_phieu_chi_gui import desktop\ndesktop({actions!r}, {report!r})"
+            code = f"from d1_tools import gui_desktop_batch\ngui_desktop_batch({actions!r}, {report!r})"
             entry = {"started_at": _timestamp(), "oracle_family": family, "tool_calls": []}
             steps.append(entry)
             for name, args in [("execute", {"code": code}),
                                ("view_image", {"path": self._runtime.root + "/state/voucher.png"})]:
-                call = {"id": f"voucher_{name}_{len(steps)}", "name": name, "arguments": json.dumps(args)}
+                call = {"id": f"d5_desktop_{name}_{len(steps)}", "name": name, "arguments": json.dumps(args)}
                 entry["tool_calls"].append(call)
                 call["result"], image = await self._tool(name, call["arguments"], environment,
                                                          deadline - time.monotonic())
@@ -918,7 +1003,7 @@ class TeamAgent(BaseAgent):
                     if not call["result"].startswith("exit_code: 0\n"):
                         if not review.awaiting and not review.done:
                             return False
-                        raise RuntimeError("Check last voucher action before retry")
+                        raise RuntimeError("Check last desktop action before retry")
                     if report is not None:
                         return True
             if not image:
@@ -937,45 +1022,7 @@ class TeamAgent(BaseAgent):
             except (ValueError, KeyError, TypeError) as exc:
                 actions = []
                 review.error = str(exc)[:150]
-        raise RuntimeError("Incomplete voucher review")
-
-    async def _warehouse(self, module, paths, instruction, environment, deadline, steps, call_model, family):
-        if not {"requests", "bs4", "pypdf"}.issubset(self._runtime.libraries):
-            return False
-
-        async def tool(name, args):
-            call = {"id": f"warehouse_{len(steps)}", "name": name, "arguments": json.dumps(args)}
-            steps.append({"started_at": _timestamp(), "oracle_family": family, "tool_calls": [call]})
-            call["result"], image = await self._tool(name, call["arguments"], environment,
-                                                     deadline - time.monotonic())
-            return call["result"], image
-
-        vision = {}
-        if paths:
-            content = [{"type": "text", "text": module.PROMPT}]
-            for path in paths:
-                _, image = await tool("view_image", {"path": path})
-                if not image:
-                    return False
-                content.append({"type": "image_url", "image_url": {"url": image}})
-            record = {}
-            steps.append(record)
-            await call_model(record, messages=[{"role": "user", "content": content}], max_tokens=3072)
-            text = record["content"] or ""
-            try:
-                vision, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
-            except ValueError:
-                return False
-        name = module.__name__.split(".")[-1]
-        code = f"import warehouse, {name}\nwarehouse.run({name}, {instruction!r}, {vision!r})"
-        if len(code) > 12000:
-            return False
-        result, _ = await tool("execute", {"code": code})
-        if result.startswith("exit_code: 0\nstdout:\nWarehouse preflight declined:"):
-            return False
-        if not result.startswith("exit_code: 0\nstdout:\nWarehouse verified"):
-            raise RuntimeError("Unconfirmed warehouse update. Inspect documents before retrying.")
-        return True
+        raise RuntimeError("Incomplete desktop review")
 
     def _oracle_tool(self, prefix, route, environment, deadline, steps):
         async def tool(name, args):
@@ -1154,35 +1201,6 @@ class TeamAgent(BaseAgent):
         result, _ = await tool("execute", {"code": code})
         return result.startswith("exit_code: 0\nstdout:\nPDF verified ")
 
-    async def _run_prices(self, instruction, route, environment, deadline, steps, call_model):
-        task = oracle_prices.recognize(instruction)
-        if not task or not {"pypdf", "bs4", "requests"}.issubset(self._runtime.libraries):
-            return False
-
-        tool = self._oracle_tool("prices", route, environment, deadline, steps)
-        transcription = ""
-        if task.notice and task.notice.endswith(".png"):
-            _, image = await tool("view_image", {"path": task.notice})
-            if not image:
-                return False
-            record = {}
-            steps.append(record)
-            await call_model(record, messages=[{"role": "user", "content": [
-                {"type": "text", "text": oracle_prices.VISION_PROMPT},
-                {"type": "image_url", "image_url": {"url": image}},
-            ]}], max_tokens=2048)
-            transcription = record["content"] or ""
-        code = f"from oracle_prices import run\nrun({instruction!r}, {transcription!r})"
-        if len(code) > 12000:
-            return False
-        result, _ = await tool("execute", {"code": code})
-        if result.startswith("exit_code: 0\nstdout:\nPricing preflight declined:"):
-            return False
-        if not result.startswith("exit_code: 0\nstdout:\nPrices verified:"):
-            # A save may have completed even when the response was lost.
-            raise RuntimeError("Unconfirmed price update. Check the catalog before retrying.")
-        return True
-
     async def run(self, instruction, environment, context) -> None:
         connection = self.model_connection
         secret = connection.api_key
@@ -1312,10 +1330,10 @@ class TeamAgent(BaseAgent):
                     return
                 self._save(steps, secret)
             if route and route.family == "d5.cap-nhat-thong-tin-khach" and "THIEU_DAU" in instruction:
-                if await self._vouchers(None, environment, deadline, steps, call_model, route.family, customers):
+                if await self._run_d5_desktop(environment, deadline, steps, call_model, route.family, customers):
                     return
             if route and route.family == "d5.chon-nha-cung-cap" and "bi_loai" in instruction:
-                if await self._vouchers(None, environment, deadline, steps, call_model, route.family, suppliers):
+                if await self._run_d5_desktop(environment, deadline, steps, call_model, route.family, suppliers):
                     return
             if route and (route.family in oracle_receipts.SOLVERS or route.family in oracle_d5.SOLVERS):
                 async def receipt_tool(name, args):
@@ -1354,25 +1372,6 @@ class TeamAgent(BaseAgent):
                     if result.startswith("exit_code: 0\n") and marker in result:
                         return
                     self._save(steps, secret)
-            if route and route.family == "d1.nhap-kho-theo-giao-hang":
-                spec = oracle_nhap_kho_theo_giao_hang.inputs(instruction)
-                if spec:
-                    count, scanned = spec
-                    paths = [f"/app/files/phieu_giao/phieu_giao_{i:02}.png"
-                             for i in range(1, count + 1)] if scanned else []
-                    if await self._warehouse(oracle_nhap_kho_theo_giao_hang, paths, instruction,
-                                             environment, deadline, steps, call_model, route.family):
-                        return
-            if route and route.family == "d1.duyet-phieu-chi-gui":
-                dept = vouchers.department(instruction)
-                if dept and await self._vouchers(dept, environment, deadline, steps, call_model, route.family):
-                    return
-            if route and route.family == "d1.dieu-chinh-ton-kho":
-                spec = oracle_dieu_chinh_ton_kho.inputs(instruction)
-                if spec and await self._warehouse(
-                        oracle_dieu_chinh_ton_kho, [spec[-1]] if spec[-1].endswith(".png") else [],
-                        instruction, environment, deadline, steps, call_model, route.family):
-                    return
             if route and route.family in VIEWERS:
                 if await self._viewer(instruction, route, environment, deadline, steps, call_model):
                     return
@@ -1383,15 +1382,13 @@ class TeamAgent(BaseAgent):
             if route and route.family in ("d4.tra-danh-sach", "d4.trich-cong-van"):
                 if await self._pdf(instruction, route, environment, deadline, steps, call_model):
                     return
-            if route and route.family == "d1.cap-nhat-gia-hang-loat":
-                if await self._run_prices(instruction, route, environment, deadline, steps, call_model):
-                    return
-                self._save(steps, secret)
             if route:
                 messages[0]["content"] += (
                     "\nSuggested strategy, subject to the task instructions and current documents: "
                     + route.strategy
                 )
+                if route.family in D1_SKILL_BY_FAMILY:
+                    messages[0]["content"] += _d1_system_guidance(route.family)
                 if route.family in D3_SKILL_BY_FAMILY:
                     messages[0]["content"] += _d3_system_guidance(route.family)
             code = _oracle_code(instruction)
