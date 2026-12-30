@@ -52,7 +52,7 @@ def rows(doc):
 class Site:
     def __init__(self, instruction):
         import requests
-        match = require(re.search(r"(http://(?:shop|mail)\.local:8080)/(admin|erp|quan-ly)?", instruction))
+        match = require(re.search(r"(http://(?:shop|mail|erp)\.local:8080)/(admin|erp|quan-ly)?", instruction))
         self.base, self.skin = match.groups()
         self.client = requests.Session()
         self.client.headers["Cookie"] = Path("/app/.session").read_text().strip()

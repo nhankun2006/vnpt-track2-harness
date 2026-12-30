@@ -127,3 +127,20 @@ Container của từng task có môi trường Python riêng.
 uv pip install --python .venv/bin/python -r team_agent/tests/requirements.txt
 .venv/bin/python -m unittest discover -s team_agent/tests
 ```
+
+## D6 · Quyết định theo quy chế
+
+Chuẩn bị gói thư viện bằng `.venv/bin/python build_runtime.py` trước khi chạy. Nếu thiếu thư viện cần thiết, agent đi theo vòng lặp thông thường.
+
+- `d6_web.py` dùng cookie phiên, đọc PDF và lấy dữ liệu qua giao diện mà đề chỉ định. Với công tác phí, agent quét các trang, lọc phòng và trạng thái, tính ngày hết hạn, tra quyết định cử đi nếu có, đối chiếu chứng từ với định mức rồi mới ghi. Với khuyến mãi, agent xét ngày đặt, lượt đã dùng, nhóm loại trừ, mức tối thiểu và khả năng cộng dồn theo thứ tự ưu tiên. Với hoàn tiền, agent ghép sản phẩm được yêu cầu với dòng hàng, kiểm tra phiếu cũ và thời hạn rồi phân bổ phí vận chuyển. Bài ví dụ hỗ trợ đổi địa chỉ, hủy đơn và đổi cỡ cùng sản phẩm.
+- `d6_gui.py` chỉ dùng ảnh và thao tác desktop 1280×720. Agent mở quy chế, đọc danh sách chờ, kiểm tra chi tiết, tính quỹ phép hoặc công nợ và xác nhận từng kết quả. Python trừ khoản thu đã phân bổ theo hóa đơn, cộng dồn đơn bán chịu đã duyệt của cùng khách và bỏ qua đơn trả trước khi tính dư nợ. Khi đọc lại không chắc chắn, agent kiểm tra ảnh lần nữa trước khi dừng, không gửi lại thao tác ghi.
+- Phạm vi đã thử là các giao diện và mẫu câu trong D6 public. Luồng nghỉ phép xử lý phép năm. Cần kiểm tra lại nếu bố cục desktop, mẫu chứng từ, điều kiện chính sách hoặc cách diễn đạt yêu cầu thay đổi.
+
+Chạy bộ public từ thư mục kit và đối chiếu ngoại tuyến sau khi job kết thúc.
+
+```bash
+.venv/bin/track2 run -p tasks/public -i 'd6.*' --agent-import-path team_agent.agent:TeamAgent --job-name d6-public
+.venv/bin/python team_agent/tests/compare_d6.py ../../pseudo_ground_truth jobs/d6-public
+```
+
+Có thể truyền thêm thư mục job chạy lại ở cuối lệnh so sánh. Công cụ dùng lượt mới nhất trong job cuối có chứa bài đó. Nó so JSON đã phân tích và các thay đổi nghiệp vụ trong `db_diff.jsonl` với `answer.json` và `expected_actions.json`, kể cả quỹ phép được hệ thống tự trừ. Công cụ bỏ qua nhật ký kiểm toán và mốc thời gian ghi. Dữ liệu tham chiếu chỉ dùng lúc kiểm thử ngoài harness. Điểm chính thức phụ thuộc bộ chấm của BTC.

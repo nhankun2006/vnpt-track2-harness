@@ -49,7 +49,7 @@ class TaskRuntime:
                                  "oracle_don_hang_b2b.py",
                                  "oracle_ho_so_du_thau.py",
                                  "oracle_tra_cuu_bao_hanh.py",
-                                 "d5_web.py", "oracle_doi_chieu_ba_ben.py",
+                                 "d6_web.py", "d6_gui.py", "d5_web.py", "oracle_doi_chieu_ba_ben.py",
                                  "oracle_prices.py", "price_shop.py", "warehouse.py", "receipt_files.py",
                                  "oracle_dieu_chinh_ton_kho.py", "oracle_duyet_phieu_chi_gui.py",
                                  "document_viewer.py", "oracle_nhap_kho_theo_giao_hang.py", "oracle_doi_chieu_nhap_kho.py",

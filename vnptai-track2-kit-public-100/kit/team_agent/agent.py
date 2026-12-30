@@ -35,7 +35,8 @@ from team_agent import oracle_interviews, oracle_nhap_kho_theo_giao_hang, oracle
 from team_agent import oracle_doi_chieu_nhap_kho as receipts
 from team_agent.guidance import feedback
 from team_agent import oracle_tra_danh_sach as purchases, oracle_trich_cong_van as letters
-from team_agent.oracle_routes import identify
+from team_agent.oracle_routes import Route, identify
+from team_agent import d6_gui
 from team_agent.runtime import SKILLS, TaskRuntime
 from team_agent.trajectory import to_atif
 
@@ -1305,6 +1306,33 @@ class TeamAgent(BaseAgent):
                 return
 
             route = identify(instruction)
+            if (not route and "chinh_sach_huy_doi_don.pdf" in instruction
+                    and "http://shop.local:8080/admin" in instruction):
+                route = Route("d6.huy-doi-don", (), "Xác minh số điện thoại, trạng thái và từng yêu cầu đổi đơn.")
+            if (route and route.family in {"d6.ap-dung-ma-giam-gia", "d6.cong-tac-phi",
+                                           "d6.hoan-tien", "d6.huy-doi-don"}
+                    and {"requests", "bs4"}.issubset(self._runtime.libraries)):
+                tool = self._oracle_tool("d6", route, environment, deadline, steps)
+                code = f"from d6_web import run\nrun({instruction!r})"
+                result, _ = await tool("execute", {"code": code})
+                if not result.startswith("exit_code: 0\n") or "D6 verified" not in result:
+                    raise RuntimeError("D6 verification failed, check last write before retry")
+                return
+            if (route and route.family in d6_gui.FAMILIES
+                    and {"requests", "PIL"}.issubset(self._runtime.libraries)):
+                tool = self._oracle_tool("d6", route, environment, deadline, steps)
+
+                async def read_screen(content):
+                    allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
+                    selected = next((m.strip() for m in allowed if m.strip().endswith("/v-pro")), model)
+                    record = {"oracle_family": route.family, "model": selected}
+                    steps.append(record)
+                    await call_model(record, request_model=selected, max_tokens=1024,
+                                     messages=[{"role": "user", "content": content}])
+                    return record["content"]
+
+                if await d6_gui.run(route.family, instruction, self._runtime.root, tool, read_screen):
+                    return
             if (route and route.family in d3_batches.FAMILIES
                     and {"PIL", "pypdf", "openpyxl"}.issubset(self._runtime.libraries)
                     and self._runtime.bundled):
