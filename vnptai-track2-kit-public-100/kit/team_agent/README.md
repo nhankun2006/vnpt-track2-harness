@@ -144,3 +144,9 @@ Chạy bộ public từ thư mục kit và đối chiếu ngoại tuyến sau kh
 ```
 
 Có thể truyền thêm thư mục job chạy lại ở cuối lệnh so sánh. Công cụ dùng lượt mới nhất trong job cuối có chứa bài đó. Nó so JSON đã phân tích và các thay đổi nghiệp vụ trong `db_diff.jsonl` với `answer.json` và `expected_actions.json`, kể cả quỹ phép được hệ thống tự trừ. Công cụ bỏ qua nhật ký kiểm toán và mốc thời gian ghi. Dữ liệu tham chiếu chỉ dùng lúc kiểm thử ngoài harness. Điểm chính thức phụ thuộc bộ chấm của BTC.
+
+## D5 trên desktop và đọc tài liệu
+
+Chạy `.venv/bin/python build_runtime.py` để đóng gói Pillow và requests. Với hai dạng cập nhật hồ sơ và chọn nhà cung cấp, `d5_screen.capture` nhận diện liên kết qua ảnh Chromium 1280×720 ở bốn giao diện đã kiểm tra. Skill `d5_desktop` mô tả thao tác trong Code Mode. Agent điều hướng bằng desktop API và gửi từng ảnh cho model đọc theo loại chứng từ. Mỗi lần đọc có tối đa hai yêu cầu model khi phản hồi thiếu trường. Python chọn thư mới nhất, lập danh sách việc cần làm và đối chiếu sau khi đóng phiếu hoặc gửi thư. Nếu không xác nhận được kết quả, lượt chạy dừng để tránh ghi trùng.
+
+Các điểm bấm, vị trí dấu và màu liên kết phụ thuộc giao diện và mức zoom. Chỉ hỗ trợ danh sách nằm trọn trên màn hình đầu tiên. Khi bố cục đổi cần kiểm tra lại bằng ảnh. Với bảo hành, agent đọc văn bản chính sách riêng, dùng ảnh khi PDF không trích được quy định. Với đối chiếu ba bên, agent tách quy chế khỏi đơn mua và đọc lại từng ảnh khi lô sai cấu trúc. Chỉ thực hiện bước ghi sau khi thu đủ bản ghi. Task public không có bộ chấm cục bộ.

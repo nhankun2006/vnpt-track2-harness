@@ -54,6 +54,8 @@ from oracle_prices import recognize
 assert recognize("unknown") is None
 assert solve({}, 2) == {}
 assert 'batch_html' in tools.search_skill(name='batch_processing')
+import d5_screen
+assert 'd5_screen.capture' in tools.search_skill(name='d5_desktop')
 checkpoint('partial', {'rows': 4})
 tools.save_script('calc', "value = tools.restore('partial')['rows'] * 2")
 """))
