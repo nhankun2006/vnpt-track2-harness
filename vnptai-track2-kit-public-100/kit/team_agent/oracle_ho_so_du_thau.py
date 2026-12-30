@@ -13,15 +13,26 @@ PROMPT = """Mỗi ảnh gồm các trang của một tài liệu, ngày YYYY-MM-
 Thư mời thầu trả {"names":{"mã loại":"tên tệp nộp chính xác.pdf",...}}.
 Công văn làm rõ trả {"opening":"ngày mở điều chỉnh","months":số tháng nghiệm thu,"minimum":số triệu đồng}.
 Phụ lục đính chính trả {"days":số ngày tối thiểu ở dòng ✓}.
-Tài liệu ngoài danh mục trả {"code":null}. Với tài liệu khác trả
+"""
+DOCUMENT_PROMPT = """Mỗi ảnh đúng một tài liệu, ghi ngày YYYY-MM-DD. Trả phẳng, không bọc trong data hay file_name.
+Đọc từng tiêu đề độc lập. Thông báo và biên bản nội bộ ngoài danh mục chỉ trả {"code":null}.
+Giấy đăng ký doanh nghiệp là GPKD, báo cáo tài chính là BCTC, hợp đồng tương tự là HDTT,
+chứng chỉ năng lực là CCNL, cam kết bảo hành là CKBH. Không dùng số lưu trữ làm mã loại.
+Với mỗi tài liệu dự thầu trả
 {"code":"GPKD/BCTC/HDTT/CCNL hoặc mã loại khác","archive":"số lưu trữ văn thư","issued":"ngày cấp",
 "expiry":"ngày hết hạn ở dòng ✓ hoặc null nếu vô hạn","duration":số ngày từ ngày cấp nếu ghi theo ngày hoặc null,
 "audited":true nếu đã kiểm toán,"accepted":"ngày nghiệm thu hoặc null nếu chưa","value":giá trị triệu đồng}.
 Không lấy ngày ở dòng ✗. Chỉ ghi true khi đã xác nhận."""
 
 
+def document_date(value):
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", value):
+        return datetime.strptime(value, "%d/%m/%Y").date()
+    return date.fromisoformat(value)
+
+
 def select(rules, docs):
-    opening = date.fromisoformat(rules["opening"])
+    opening = document_date(rules["opening"])
     month = opening.year * 12 + opening.month - 1 - rules["months"]
     y, m = divmod(month, 12)
     oldest = date(y, m + 1, min(opening.day, calendar.monthrange(y, m + 1)[1]))
@@ -37,12 +48,12 @@ def select(rules, docs):
         if code == "BCTC" and item["audited"] is not True:
             continue
         if code == "HDTT" and (not item["accepted"] or item["value"] < rules["minimum"]
-                               or not oldest <= date.fromisoformat(item["accepted"]) <= opening):
+                               or not oldest <= document_date(item["accepted"]) <= opening):
             continue
-        issued = date.fromisoformat(item["issued"])
+        issued = document_date(item["issued"])
         if issued > opening:
             continue
-        expiry = date.fromisoformat(item["expiry"]) if item["expiry"] else date.max
+        expiry = document_date(item["expiry"]) if item["expiry"] else date.max
         if item.get("duration") is not None:
             expiry = issued + timedelta(days=item["duration"])
         if expiry < threshold:
@@ -51,7 +62,10 @@ def select(rules, docs):
             candidates[code].append((issued, filename))
     chosen = {code: max(files, key=lambda pair: pair[0])[1] for code, files in candidates.items()}
     duplicates = sorted(group for group in archives.values() if len(group) > 1)
-    return chosen, dict(hop_le=sorted(chosen), het_han=sorted(expired - chosen.keys()), trung_lap=duplicates)
+    order = list(rules["names"])
+    return chosen, dict(hop_le=[code for code in order if code in chosen],
+                        het_han=[code for code in order if code in expired and code not in chosen],
+                        trung_lap=duplicates)
 
 
 def collect(site, instruction, pages):

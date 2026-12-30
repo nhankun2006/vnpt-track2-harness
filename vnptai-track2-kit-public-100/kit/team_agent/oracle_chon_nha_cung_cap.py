@@ -1,21 +1,7 @@
 """Evaluate quotes in the order and units specified by the procurement memo."""
 from datetime import date
 
-from team_agent.oracle_cap_nhat_thong_tin_khach import GUIDE, Review as DesktopReview
-
-
-PROMPT = GUIDE + """
-Khi mở thư yêu cầu ghi ngay trước khi mở PDF
-{"event":"request","id":"M-...","email":"...","date":"YYYY-MM-DD","days":số ngày giao tối đa,
-"qty":{"kho":số lượng từng chiếc}}. Mở PDF rồi ghi đúng mã lý do theo thứ tự Điều trong PDF:
-{"event":"policy","rules":{"valid":"mã hết hạn","signed":"mã thiếu chữ ký","seal":"mã thiếu dấu",
-"delivery":"mã giao trễ"}}. Nếu chung lý do dùng cùng mã.
-Với từng NCC xem hết báo giá rồi ghi {"event":"quote","id":"NCC-...","signed":true,"seal":true,
-"until":"YYYY-MM-DD","days":số ngày giao,"pack":chiếc mỗi kiện,"unit":đơn giá một kiện,
-"threshold":từ bao nhiêu kiện,"percent":số phần trăm giảm,"fee":phí giao mỗi kho,
-"free":ngưỡng miễn phí giao tính bằng đồng}. Nhãn đỏ ĐÃ KÝ VÀ ĐÓNG DẤU xác nhận cả hai.
-Khi đủ gửi {"event":"plan","count":số NCC}.
-"""
+from team_agent.oracle_cap_nhat_thong_tin_khach import Review as DesktopReview
 
 
 def delivered_cost(q, quantities):

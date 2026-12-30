@@ -16,6 +16,7 @@ class TestTachThanhDong(unittest.TestCase):
         self.assertEqual(solver.parse_orders("#160 (không hủy); DH170 (khách bỏ)"), [160])
         self.assertEqual(solver.parse_orders("640 (KH hỏi hủy - đã thuyết phục giữ)"), [640])
         self.assertEqual(solver.parse_orders("ĐH-610 (hủy phí ship - đơn vẫn giao); 560 (giao lại lần 2)"), [610, 560])
+        self.assertEqual(solver.parse_orders("630 (bỏ - lên đơn mới), ĐH170"), [170])
         self.assertEqual(solver.parse_orders(None), [])
 
     @unittest.skipUnless(TASKS.is_dir(), "Public kit installed separately")

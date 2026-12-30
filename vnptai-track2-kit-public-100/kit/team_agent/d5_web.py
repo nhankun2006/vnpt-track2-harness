@@ -21,7 +21,66 @@ def pdf(data):
     return subprocess.check_output(["pdftotext", "-layout", "-", "-"], input=data, timeout=10).decode()
 
 
-def scan(data, label, pages):
+def checked_pairs(image):
+    """Find adjacent checkbox pairs with opposite marks in a validity column."""
+    width, height = image.size
+    # Dark connected components in the right third. Only square outlines
+    # with a continuous frame and recognizable diagonal strokes qualify.
+    mask = image.convert("L").point(lambda v: 255 if v < 150 else 0)
+    pixels = mask.load()
+    columns = {}
+    for y in range(height):
+        for x in range(width * 2 // 3, width):
+            if not pixels[x, y]:
+                continue
+            stack = [(x, y)]
+            left = right = x
+            bottom = y
+            while stack:
+                i, j = stack.pop()
+                if not (0 <= i < width and 0 <= j < height and pixels[i, j]):
+                    continue
+                pixels[i, j] = 0
+                left, right, bottom = min(i, left), max(i, right), max(j, bottom)
+                stack.extend(((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)))
+            size = right - left + 1
+            if not 13 <= size <= 24 or abs(bottom - y + 1 - size) > 1:
+                continue
+            icon = image.crop((left, y, right + 1, bottom + 1)).convert("L").resize((16, 16))
+            if any(icon.getpixel(p) > 160 for p in [(0, 8), (15, 8), (8, 0), (8, 15)]):
+                continue
+            def ink(a, b):
+                return sum(icon.crop((a, b, a + 4, b + 4)).histogram()[:160])
+            if ink(8, 4) < 3 or ink(4, 8) < 3:
+                continue
+            if ink(4, 4) <= 1 and ink(8, 9) <= 3:
+                checked = True
+            elif ink(4, 4) >= 4 and ink(8, 9) >= 5:
+                checked = False
+            else:
+                continue
+            columns.setdefault(left, []).append((y, size, checked))
+    for marks in columns.values():
+        if len(marks) != 2:
+            continue
+        (first, size, a), (second, other, b) = marks
+        if a != b and size == other and 1.6 * size < second - first < 2.4 * size:
+            yield (second if a else first), size
+
+
+def hide_crossed_rows(path):
+    """Mask only rejected rows on a disposable rendering, never on the source."""
+    from PIL import Image
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+    rejected = list(checked_pairs(image))
+    if rejected:
+        for top, size in rejected:
+            image.paste("white", (0, top - size // 3, image.width, top + size + size // 3))
+        image.save(path)
+
+
+def scan(data, label, pages, *, checked=False):
     """Group pages by source document; filenames are never supplied by the model."""
     if data.startswith(b"%PDF"):
         stem = work() / f"render{len(pages)}"
@@ -29,6 +88,9 @@ def scan(data, label, pages):
                        input=data, check=True, timeout=18)
         images = sorted(work().glob(stem.name + "-*.png"))
         require(images)
+        if checked:
+            for image in images:
+                hide_crossed_rows(image)
         output = work() / f"d5-{len(pages)}.png"
         if len(images) == 1:
             images[0].rename(output)
@@ -38,7 +100,10 @@ def scan(data, label, pages):
         pages.append(label)
     else:
         require(data.startswith(b"\x89PNG"))
-        (work() / f"d5-{len(pages)}.png").write_bytes(data)
+        output = work() / f"d5-{len(pages)}.png"
+        output.write_bytes(data)
+        if checked:
+            hide_crossed_rows(output)
         pages.append(label)
 
 
@@ -52,7 +117,7 @@ def rows(doc):
 class Site:
     def __init__(self, instruction):
         import requests
-        match = require(re.search(r"(http://(?:shop|mail)\.local:8080)/(admin|erp|quan-ly)?", instruction))
+        match = require(re.search(r"(http://(?:shop|mail|erp)\.local:8080)/(admin|erp|quan-ly)?", instruction))
         self.base, self.skin = match.groups()
         self.client = requests.Session()
         self.client.headers["Cookie"] = Path("/app/.session").read_text().strip()

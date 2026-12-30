@@ -7,9 +7,7 @@ from xml.etree import ElementTree
 
 FAMILY = "d5.doi-chieu-ba-ben"
 MARKERS = ("quy_che_doi_chieu.pdf", "hoa_don_lech", "but_toan")
-LIBS = ("requests", "bs4")
-PROMPT = """Ảnh quy chế trả {"priority":["mã lý do theo thứ tự quy chế",...]}. Đơn mua: {"mst":"giữ số 0 đầu","sku":"...","qty":số lượng đặt,"price":đơn giá,
-"total":tổng tiền}. Dùng số nguyên không phân cách, chỉ dòng còn hiệu lực."""
+LIBS = ("PIL", "requests", "bs4")
 
 
 def reconcile(order, inv, amount, received, ledger, cutoff):
@@ -87,7 +85,7 @@ def collect(site, instruction, pages):
             continue
         po, number = re.search(r"(PO-\d+).*?hóa đơn (\d+)", v["purpose"]).groups()
         mail, inv = invoices[po, number]
-        scan((base / "don_mua" / (po + ".pdf")).read_bytes(), po, pages)
+        scan((base / "don_mua" / (po + ".pdf")).read_bytes(), po, pages, checked=True)
         result.append([v, mail, inv, stock[po, inv["sku"]]])
     require(result)
     return cutoff, result
@@ -123,4 +121,4 @@ def apply(site, context, records):
     for key, mail in replies.items():
         site.reply(mail, f"Kết quả đối chiếu: TU_CHOI\nMã lý do: {report[key]['reason_code']}\nSố phiếu chi: {key}")
     site.verify_sent([m["id"] for m in replies.values()])
-    return dict(phieu_chi=report, hoa_don_lech=sorted(rejected))
+    return dict(phieu_chi=report, hoa_don_lech=rejected)

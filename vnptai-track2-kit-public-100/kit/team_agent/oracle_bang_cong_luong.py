@@ -76,11 +76,7 @@ def parse_policy(pdf_text):
     probation_tax_rate = _pct(r"khấu trừ\s*([\d,]+)%\s*tổng thu nhập", "0.10")
     probation_tax_min = _vnd(r"nếu tổng này từ\s*([\d.]+)\s*đồng", "2000000")
     personal_deduction = _vnd(r"giảm trừ bản thân\s*([\d.]+)\s*đồng", "15500000")
-    dependent_deduction = _vnd(r"-\s*([\d.]+)\s*đồng\s*cho mỗi người phụ thuộc|−\s*([\d.]+)\s*đồng\s*cho mỗi người phụ thuộc", "6200000")
-    if dependent_deduction == Decimal(6200000):
-        dm = re.search(r"([\d.]+)\s*đồng\s*cho mỗi người phụ thuộc", clean, flags=re.IGNORECASE)
-        if dm:
-            dependent_deduction = _parse_money(dm.group(1))
+    dependent_deduction = _vnd(r"([\d.]+)\s*đồng\s*cho mỗi người phụ thuộc", "6200000")
 
     return {
         "holidays": holidays,

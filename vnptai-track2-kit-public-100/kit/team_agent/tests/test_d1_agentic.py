@@ -102,11 +102,17 @@ class D1ArchitectureTests(unittest.TestCase):
             "oracle_prices.py",
             "oracle_dieu_chinh_ton_kho.py",
             "oracle_nhap_kho_theo_giao_hang.py",
-            "oracle_duyet_phieu_chi_gui.py",
             "price_shop.py",
             "warehouse.py",
         ):
             self.assertFalse((ROOT / removed).exists(), removed)
+
+        from team_agent import oracle_duyet_phieu_chi_gui as gui_shim
+
+        self.assertIs(gui_shim.click, d1_tools.gui_click)
+        self.assertIs(gui_shim.desktop, d1_tools.gui_desktop_batch)
+        for legacy_attr in ("Review", "PROMPT", "solve"):
+            self.assertFalse(hasattr(gui_shim, legacy_attr), legacy_attr)
 
     def test_system_prompt_has_no_d1_bloat_for_other_domains(self):
         self.assertNotIn("d1_tools", SYSTEM)
@@ -281,11 +287,16 @@ class D1AgentLoopTests(unittest.IsolatedAsyncioTestCase):
                 "oracle_prices.py",
                 "oracle_dieu_chinh_ton_kho.py",
                 "oracle_nhap_kho_theo_giao_hang.py",
-                "oracle_duyet_phieu_chi_gui.py",
                 "price_shop.py",
                 "warehouse.py",
             ):
                 self.assertFalse((rt / legacy).exists(), legacy)
+            shim = rt / "oracle_duyet_phieu_chi_gui.py"
+            self.assertTrue(shim.is_file())
+            shim_text = shim.read_text(encoding="utf-8")
+            self.assertIn("gui_desktop_batch as desktop", shim_text)
+            self.assertNotIn("class Review", shim_text)
+            self.assertNotIn("PROMPT =", shim_text)
             for skill in D1_SKILLS:
                 self.assertTrue((rt / f"{skill}.md").is_file())
 
