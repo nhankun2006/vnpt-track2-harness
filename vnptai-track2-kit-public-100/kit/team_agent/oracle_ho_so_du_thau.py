@@ -62,7 +62,10 @@ def select(rules, docs):
             candidates[code].append((issued, filename))
     chosen = {code: max(files, key=lambda pair: pair[0])[1] for code, files in candidates.items()}
     duplicates = sorted(group for group in archives.values() if len(group) > 1)
-    return chosen, dict(hop_le=sorted(chosen), het_han=sorted(expired - chosen.keys()), trung_lap=duplicates)
+    order = list(rules["names"])
+    return chosen, dict(hop_le=[code for code in order if code in chosen],
+                        het_han=[code for code in order if code in expired and code not in chosen],
+                        trung_lap=duplicates)
 
 
 def collect(site, instruction, pages):

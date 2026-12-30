@@ -63,3 +63,74 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(warranty.policy_rules(text), dict(reset=True, merge=True, exclude=True))
         with self.assertRaises(ValueError):
             warranty.policy_rules("Không gia hạn")
+
+    async def test_single_policy_without_rows_keeps_solver_active(self):
+        vision = AsyncMock(return_value='{"priority":["SAI_MST","TRUNG_HOA_DON","NHAP_THIEU","LECH_DON_GIA"]}')
+        rows = await oracle_d5.read_batch(match, [("Quy chế", "image")], vision)
+        self.assertEqual(rows[0]["priority"][0], "SAI_MST")
+        self.assertEqual(vision.await_count, 1)
+        self.assertIsNone(await oracle_d5.read_batch(match, [("PO-1", "image")], vision))
+        self.assertEqual(vision.await_count, 3)
+
+    async def test_b2b_separate_price_and_stock_and_unwrap_only_own_label(self):
+        module = oracle_d5.oracle_don_hang_b2b
+        label = "tl_gia_a.pdf"
+        self.assertNotEqual(oracle_d5.schema(module, label), oracle_d5.schema(module, "tl_kho_a.pdf"))
+        vision = AsyncMock(side_effect=[
+            '{"rows":[{"groups":{"SKU":{"sell":true}}}]}',
+            '{"rows":[{"tl_gia_a.pdf":{"sku":"A","dealer":1,"project":2}}]}',
+        ])
+        self.assertEqual((await oracle_d5.read_batch(module, [(label, "image")], vision))[0]["sku"], "A")
+        self.assertEqual(vision.await_count, 2)
+
+    async def test_b2b_group_pages_split_after_mismatched_batch(self):
+        module = oracle_d5.oracle_don_hang_b2b
+        vision = AsyncMock(side_effect=[
+            '{"rows":[{"groups":{"KH-1":"Đại lý"}}]}',
+            '{"rows":[{"groups":{"KH-1":"Đại lý"}}]}',
+            '{"rows":[{"groups":{"KH-2":"Dự án"}}]}',
+        ])
+        rows = await oracle_d5.read_batch(
+            module, [("tl_nhom_a.pdf", "a"), ("tl_nhom_b.pdf", "b")], vision)
+        self.assertEqual(rows, [{"groups": {"KH-1": "Đại lý"}}, {"groups": {"KH-2": "Dự án"}}])
+
+    def test_b2b_product_name_resolves_to_catalog_sku(self):
+        module = oracle_d5.oracle_don_hang_b2b
+        catalog = {"CHUOT-LG": {"name": "Chuột không dây Logitech M331"}}
+        self.assertEqual(module.canonical(catalog, "Chuột không dây Logitech M331"), "CHUOT-LG")
+        self.assertEqual(module.canonical(catalog, "CHUOT-LG"), "CHUOT-LG")
+        with self.assertRaises(KeyError):
+            module.canonical(catalog, "Không có trong bảng giá")
+
+    def test_b2b_groups_reject_empty_or_unknown(self):
+        module = oracle_d5.oracle_don_hang_b2b
+        label = "tl_nhom_a.pdf"
+        self.assertTrue(oracle_d5.valid_row(module, label, {"groups": {"KH-1": "Đại lý"}}))
+        self.assertFalse(oracle_d5.valid_row(module, label, {"groups": {}}))
+        self.assertFalse(oracle_d5.valid_row(module, label, {"groups": {"X": "Đại lý"}}))
+        self.assertFalse(oracle_d5.valid_row(module, label, {"groups": {"KH-1": "VIP"}}))
+
+
+class CheckedRowsTests(unittest.TestCase):
+    def test_opposite_marks_in_one_column_only(self):
+        from PIL import Image, ImageDraw
+        from team_agent.d5_web import checked_pairs
+
+        def render(kinds):
+            image = Image.new("RGB", (120, 92), "white")
+            draw = ImageDraw.Draw(image)
+            for i, checked in enumerate(kinds):
+                y = 4 + i * 31
+                draw.rectangle((90, y, 105, y + 15), outline="black", width=2)
+                if checked:
+                    draw.line([(93, y + 8), (96, y + 11), (102, y + 4)], fill="black", width=2)
+                else:
+                    draw.line((94, y + 4, 101, y + 11), fill="black", width=2)
+                    draw.line((94, y + 11, 101, y + 4), fill="black", width=2)
+            return list(checked_pairs(image))
+
+        self.assertEqual(render([True, False]), [(35, 16)])
+        self.assertEqual(render([False, True]), [(4, 16)])
+        self.assertEqual(render([False, False]), [])
+        self.assertEqual(render([True]), [])
+        self.assertEqual(render([True, False, True]), [])
