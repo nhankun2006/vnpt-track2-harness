@@ -321,7 +321,7 @@ async def run_vision_workflow(
     if _parse_amount(policy.get("limit")) in (None, 0):
         return False
 
-    async def return_to_list(code, detail_paths, reference, back_pt, nav_pt):
+    async def return_to_list(code, detail_paths, reference, back_pt, nav_pt, scroll_top=False):
         # A changed viewport can still be a receipt, a modal or another detail.
         # Match the original row labels after each transition, not just a new hash.
         async def navigate(actions, suffix):
@@ -337,7 +337,11 @@ async def run_vision_workflow(
         for point, suffix in ((back_pt, ""), (nav_pt, "_nav")):
             if not point or (suffix and point == back_pt):
                 continue
-            result = await navigate([{"type": "click", "x": point[0], "y": point[1]}], suffix)
+            click_actions = [{"type": "click", "x": point[0], "y": point[1]}]
+            if scroll_top:
+                click_actions.insert(0, {"type": "key", "keys": ["Home"]})
+                scroll_top = False
+            result = await navigate(click_actions, suffix)
             if reached(result):
                 return result
             if result.get("viewport_changed") and not result.get("same_view"):
@@ -490,6 +494,9 @@ async def run_vision_workflow(
                 f"{red_ink_hint}"
                 "Kiểm tra kỹ chữ ký trưởng bộ phận, chữ ký giám đốc và con dấu đỏ giám đốc trên ảnh chứng từ "
                 "(khung viền đỏ hoặc chữ ký không kèm dấu đỏ KHÔNG tính là có dấu). "
+                "CHÚ Ý: 'status' là trạng thái HIỆN TẠI đang in trên trang chi tiết phiếu (ví dụ 'Chờ duyệt'), "
+                "KHÔNG PHẢI quyết định duyệt/từ chối theo quy chế! Nếu nút Duyệt/Từ chối/Lưu vẫn đang hiển thị "
+                "trên phiếu thì trạng thái hiện tại là 'Chờ duyệt'. "
                 "ƯU TIÊN trả nhãn 'K...' (ví dụ 'K3') cho các nút/ô nhập có nhãn cam; chỉ dùng [x,y] nếu không có nhãn K. "
                 'Trả JSON: {"code": "PC-...", "department": "tên phòng ban", "status": "Chờ duyệt/Đã duyệt/Từ chối", '
                 '"amount": 0, "doc_amount": 0, '
@@ -518,14 +525,24 @@ async def run_vision_workflow(
                     )
                 continue
             if seen_status != "pending":
-                if seen_status in ("approved", "rejected") and not det.get("same_view"):
-                    excluded.add(code)
-                if not det.get("same_view"):
-                    await call_helper(
-                        f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
-                        f"label='{code}_already', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                if not det.get("same_view") and det.get("path"):
+                    status_check = await observe(
+                        f"Chỉ đọc nguyên văn TRẠNG THÁI HIỆN TẠI đang hiển thị trên ảnh gốc của phiếu {code} "
+                        "(KHÔNG đánh giá đúng/sai theo quy chế). "
+                        'Trả JSON: {"status": "Chờ duyệt/Đã duyệt/Từ chối"}.',
+                        _unique_paths(det.get("path")),
+                        {"status"},
                     )
-                continue
+                    seen_status = _normalize_status(status_check.get("status"))
+                if seen_status != "pending":
+                    if seen_status in ("approved", "rejected") and not det.get("same_view"):
+                        excluded.add(code)
+                    if not det.get("same_view"):
+                        await call_helper(
+                            f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
+                            f"label='{code}_already', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                        )
+                    continue
 
             decision, reason = compute_voucher_decision(info, policy)
             want_bottom = bool(info.get("action_on_bottom"))
@@ -724,7 +741,9 @@ async def run_vision_workflow(
             # Verified return to the list view (never get stuck on detail or confirmation page).
             detail_paths = _unique_paths(after.get("path"), det.get("path"), confirm_path)
             back_pt = _resolve_point(check_data.get("back_to_list_point"), after.get("links") or {})
-            returned = await return_to_list(code, detail_paths, reference, back_pt, nav_back_pt)
+            returned = await return_to_list(
+                code, detail_paths, reference, back_pt, nav_back_pt, scroll_top=bool(after.get("scrolled"))
+            )
 
         seen_list_hashes.add(page_hash)
         # Check if we need to advance to a next page.
