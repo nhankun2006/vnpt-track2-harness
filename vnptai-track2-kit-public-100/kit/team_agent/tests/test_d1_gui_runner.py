@@ -514,6 +514,13 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
             if "finalize_gui_report" in code:
                 events.append("finalized")
                 return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            if "_recheck_pre'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/r1.png", "annotated": "/tmp/r1.png", "sha256": "ha1",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {"K1": [325, 240]},
+                    "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
             return "exit_code: 0\nstdout:\n" + json.dumps({
                 "path": "/tmp/x.png", "annotated": "/tmp/x.png", "sha256": "h0",
                 "viewport_changed": False, "same_view": True,
@@ -548,6 +555,8 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                     return json.dumps({"needs_confirm": True, "confirm_point": "K1",
                                        "confirm_action": "approve", "code": "PC-99", "status": "Chờ duyệt"})
                 return json.dumps({"needs_confirm": False, "code": "PC-99", "status": "Chờ duyệt"})
+            if "Kiểm tra lại trạng thái hiện tại" in text:
+                return json.dumps({"code": "PC-99", "status": "Chờ duyệt", "reason": None, "form_still_editable": True})
             if "Đọc lại kết quả đã lưu" in text:
                 return json.dumps({"code": "PC-99", "status": "Đã duyệt", "reason": None})
             raise AssertionError(text[:120])
@@ -841,6 +850,324 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
             im.save(p_btn)
             res_btn = d1_gui._detect_doc_red_ink(p_btn)
             self.assertIs(res_btn["stamp_like"], False, res_btn)
+
+    def test_chrome_toolbar_filter_and_table_row_dedupe(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Chromium-like 1280x720 screenshot with address bar + 8 multi-column blue rows.
+            p_chrome = root / "chrome_list.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            # Chrome tab strip + light address bar + separator edge around y=84
+            draw.rectangle((0, 0, 1280, 42), fill="#dee1e6")
+            draw.rectangle((0, 42, 1280, 84), fill="#ffffff")
+            draw.line((0, 85, 1280, 85), fill="#cbd5e1", width=2)
+            draw.text((260, 56), "gui.local:8000/vouchers", fill="#1d4ed8")
+            # Policy link below toolbar (must be preserved)
+            draw.text((40, 120), "Quy che PDF", fill="#1d4ed8")
+            # 8 voucher rows, each with 5 blue text runs across columns
+            for r in range(8):
+                y = 200 + r * 36
+                for x in (40, 220, 420, 640, 860):
+                    draw.text((x, y), f"PC-450{r}", fill="#1d4ed8")
+            # Non-table pager link (aligned at x=600, not repeating col x=40)
+            draw.text((600, 560), "Next page", fill="#1d4ed8")
+            im.save(p_chrome)
+
+            self.assertTrue(d1_gui._has_browser_chrome(p_chrome))
+            _, links = d1_gui._annotate_screen(
+                p_chrome, root / "chrome_list_ann.png",
+                with_grid=False, with_links=True, dedupe_rows=True, max_links=50,
+            )
+            pts = list(links.values())
+            # URL bar link (y < 86) must be dropped.
+            self.assertFalse(any(y < 86 for _, y in pts), links)
+            # Policy link near y=120 preserved.
+            self.assertTrue(any(110 <= y <= 140 for _, y in pts), links)
+            # Exactly 1 leftmost link per table row (x around 40..90).
+            row_pts = [(x, y) for x, y in pts if 190 <= y <= 490]
+            self.assertEqual(len(row_pts), 8, links)
+            self.assertTrue(all(x < 120 for x, _ in row_pts), row_pts)
+            # Pager link preserved.
+            self.assertTrue(any(550 <= y <= 580 for _, y in pts), links)
+
+            # 2) Frameless mock screenshot must NOT trigger chrome filter (preserves y=60 policy link < 86).
+            p_mock = root / "frameless.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+            draw.text((250, 60), "Quy che duyet phieu chi (PDF)", fill="#1d4ed8")
+            im.save(p_mock)
+            self.assertFalse(d1_gui._has_browser_chrome(p_mock))
+            _, mock_links = d1_gui._annotate_screen(
+                p_mock, root / "frameless_ann.png",
+                with_grid=False, with_links=True, dedupe_rows=True, max_links=50,
+            )
+            self.assertTrue(any(y < 86 for _, y in mock_links.values()), mock_links)
+
+    async def test_return_to_list_recovers_from_noop_back_click_and_finishes_second_voucher(self):
+        events = []
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", "data:image/png;base64,fake"
+            code = args["code"]
+            if "label='list_0'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L1": [300, 120], "L2": [300, 200], "L3": [300, 250], "L4": [100, 140]},
+                    "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "open_policy_pdf_pages" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
+                }), None
+            if "label='list_p0_r'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='PC-4441_back'" in code:
+                events.append("back_noop")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/d1_after.png", "annotated": "/tmp/d1_after.png", "sha256": "hd1a",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='PC-4441_back_nav'" in code:
+                events.append("back_nav_ok")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0_after1.png", "annotated": "/tmp/l0_after1.png", "sha256": "hl1",
+                    "viewport_changed": True, "same_view": False,
+                    "links": {}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='list_p0_1'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0_after1.png", "annotated": "/tmp/l0_after1.png", "sha256": "hl1",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L3": [300, 250]}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='PC-4441_det'" in code:
+                events.append("open_1")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/d1.png", "annotated": "/tmp/d1.png", "sha256": "hd1",
+                    "viewport_changed": True, "same_view": False,
+                    "links": {"K1": [300, 400]}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='PC-4442_det'" in code:
+                events.append("open_2")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/d2.png", "annotated": "/tmp/d2.png", "sha256": "hd2",
+                    "viewport_changed": True, "same_view": False,
+                    "links": {"K1": [300, 400]}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "finalize_gui_report" in code:
+                events.append("final:" + code)
+                return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            return "exit_code: 0\nstdout:\n" + json.dumps({
+                "path": "/tmp/after.png", "annotated": "/tmp/after.png", "sha256": "ha",
+                "viewport_changed": True, "same_view": False,
+                "links": {"L9": [50, 50]}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+            }), None
+
+        active = {"code": None}
+        list_calls = 0
+
+        async def read_fn(content):
+            nonlocal list_calls
+            text = content[0]["text"]
+            if "Đây là trang danh sách" in text:
+                list_calls += 1
+                if list_calls == 1:
+                    return json.dumps({
+                        "policy_link": "L1", "back_to_list": "L4",
+                        "vouchers": [{"code": "PC-4441", "link": "L2"}, {"code": "PC-4442", "link": "L3"}],
+                        "next_page": None,
+                    })
+                if list_calls == 2:
+                    return json.dumps({"vouchers": [{"code": "PC-4442", "link": "L3"}], "next_page": None})
+                return json.dumps({"vouchers": [], "next_page": None})
+            if "Đọc KỸ toàn bộ" in text:
+                return json.dumps({
+                    "limit": 15_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"},
+                    "valid_codes": ["VUOT_HAN_MUC"],
+                })
+            if "Đọc chi tiết phiếu chi" in text:
+                code = "PC-4441" if "PC-4441" in text else "PC-4442"
+                active["code"] = code
+                return json.dumps({
+                    "code": code, "department": "Phòng Kinh doanh", "status": "Chờ duyệt",
+                    "amount": 13_000_000, "has_head_signature": True, "has_director_signature": True,
+                    "has_director_stamp": True, "ui_mode": "buttons", "action_on_bottom": False,
+                    "approve_point": "K1",
+                })
+            return json.dumps({
+                "needs_confirm": False, "code": active["code"], "status": "Đã duyệt",
+                "reason": None, "back_to_list_point": "L9",
+            })
+
+        ok = await d1_gui_runner.run_vision_workflow(
+            "Hãy xử lý **tất cả phiếu chi của Phòng Kinh doanh** đang chờ duyệt.",
+            "/tmp",
+            fake_tool,
+            read_fn,
+        )
+        self.assertTrue(ok)
+        self.assertIn("back_noop", events)
+        self.assertIn("back_nav_ok", events)
+        self.assertIn("open_2", events)
+        final_evt = next(e for e in events if e.startswith("final:"))
+        self.assertIn("PC-4441", final_evt)
+        self.assertIn("PC-4442", final_evt)
+
+    async def test_clean_raw_recheck_prevents_false_retry_and_unconfirmed_write(self):
+        events = []
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", f"data:image/png;base64,{args['path']}"
+            code = args["code"]
+            if "label='list_0'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0_ann.png", "sha256": "h0",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L1": [300, 120], "L2": [300, 200]},
+                    "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "open_policy_pdf_pages" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
+                }), None
+            if "label='PC-4526_after'" in code:
+                events.append("write_once")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/after_raw.png", "annotated": "/tmp/after_ann.png", "sha256": "ha",
+                    "viewport_changed": True, "same_view": False,
+                    "links": {"K1": [60, 534]}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "label='PC-4526_retry'" in code:
+                events.append("unexpected_retry")
+            if "label='PC-4526_recheck_pre'" in code:
+                events.append("recheck_pre")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/rec_top.png", "annotated": "/tmp/rec_top_ann.png", "sha256": "hr",
+                    "viewport_changed": True, "same_view": False,
+                    "links": {}, "scrolled": True, "bottom_path": "/tmp/rec_bot.png",
+                    "bottom_annotated": "/tmp/rec_bot_ann.png", "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "finalize_gui_report" in code:
+                events.append("finalized")
+                return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            return "exit_code: 0\nstdout:\n" + json.dumps({
+                "path": "/tmp/x.png", "annotated": "/tmp/x_ann.png", "sha256": "h0",
+                "viewport_changed": False, "same_view": True,
+                "links": {"K1": [60, 534], "K2": [59, 604], "K3": [444, 604]},
+                "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+            }), None
+
+        list_calls = 0
+
+        async def read_fn(content):
+            nonlocal list_calls
+            text = content[0]["text"]
+            img_urls = [c["image_url"]["url"] for c in content if c.get("type") == "image_url"]
+            if "Đây là trang danh sách" in text:
+                list_calls += 1
+                vouchers = [{"code": "PC-4526", "link": "L2"}] if list_calls == 1 else []
+                return json.dumps({"policy_link": "L1", "vouchers": vouchers, "next_page": None})
+            if "Đọc KỸ toàn bộ" in text:
+                return json.dumps({
+                    "limit": 20_000_000,
+                    "reasons": {
+                        "over_limit": "VUOT_HAN_MUC",
+                        "missing_director": "THIEU_DUYET_GD",
+                        "missing_stamp": "THIEU_DUYET_GD",
+                    },
+                    "valid_codes": ["VUOT_HAN_MUC", "THIEU_DUYET_GD"],
+                })
+            if "Đọc chi tiết phiếu chi" in text:
+                return json.dumps({
+                    "code": "PC-4526", "department": "Phòng Kế toán", "status": "Chờ duyệt",
+                    "amount": 12_500_000, "has_head_signature": True, "has_director_signature": False,
+                    "has_director_stamp": False, "ui_mode": "dropdown", "action_on_bottom": False,
+                    "status_select_point": "K2", "reason_input_point": "K3", "save_point": "K1",
+                })
+            if "Kiểm tra màn hình sau khi bấm" in text:
+                # Clean raw image must come FIRST before annotated overlay.
+                self.assertEqual(img_urls, ["data:image/png;base64,/tmp/after_raw.png", "data:image/png;base64,/tmp/after_ann.png"])
+                # Simulate initial read mistakenly reporting Chờ duyệt due to navbar/overlay.
+                return json.dumps({"needs_confirm": False, "code": "PC-4526", "status": "Chờ duyệt", "reason": None})
+            if "Kiểm tra lại trạng thái hiện tại" in text:
+                # Clean raw top + bottom images must be supplied (no _ann overlay).
+                self.assertEqual(img_urls, ["data:image/png;base64,/tmp/rec_top.png", "data:image/png;base64,/tmp/rec_bot.png"])
+                return json.dumps({"code": "PC-4526", "status": "Từ chối", "reason": "THIEU_DUYET_GD", "form_still_editable": False})
+            raise AssertionError(text[:120])
+
+        ok = await d1_gui_runner.run_vision_workflow(
+            "Hãy xử lý **tất cả phiếu chi của Phòng Kế toán** đang chờ duyệt.",
+            "/tmp",
+            fake_tool,
+            read_fn,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(events, ["write_once", "recheck_pre", "finalized"])
+
+    async def test_wrong_voucher_same_view_does_not_press_alt_left(self):
+        events = []
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", "data:image/png;base64,fake"
+            code = args["code"]
+            if "label='PC-4509_skip'" in code:
+                events.append("unexpected_alt_left")
+            if "label='list_0'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L1": [300, 120], "L2": [300, 200]},
+                    "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "open_policy_pdf_pages" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
+                }), None
+            if "label='PC-4509_det'" in code:
+                events.append("det_same_view")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "finalize_gui_report" in code:
+                events.append("finalized")
+                return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            return "exit_code: 0\nstdout:\n" + json.dumps({
+                "path": "/tmp/x.png", "annotated": "/tmp/x.png", "sha256": "h0",
+                "viewport_changed": False, "same_view": True,
+                "links": {}, "scrolled": False, "bottom_path": None, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+            }), None
+
+        async def read_fn(content):
+            text = content[0]["text"]
+            if "Đây là trang danh sách" in text:
+                return json.dumps({"policy_link": "L1", "vouchers": [{"code": "PC-4509", "link": "L2"}], "next_page": None})
+            if "Đọc KỸ toàn bộ" in text:
+                return json.dumps({"limit": 10_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"}, "valid_codes": ["VUOT_HAN_MUC"]})
+            if "Đọc chi tiết phiếu chi" in text:
+                return json.dumps({"code": "PC-OTHER", "department": "Phòng Kỹ thuật", "status": "Chờ duyệt", "amount": 1_000_000})
+            raise AssertionError(text[:120])
+
+        ok = await d1_gui_runner.run_vision_workflow(
+            "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
+            "/tmp",
+            fake_tool,
+            read_fn,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(events, ["det_same_view", "finalized"])
 
 
 if __name__ == "__main__":

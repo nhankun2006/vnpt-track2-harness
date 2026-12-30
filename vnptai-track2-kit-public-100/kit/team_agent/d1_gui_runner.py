@@ -239,6 +239,13 @@ async def run_vision_workflow(
                     content.append({"type": "text", "text": f"Lỗi JSON ({exc}). Chỉ trả JSON hợp lệ đủ trường."})
         raise ValueError(f"Could not parse vision JSON: {last_err}")
 
+    def _unique_paths(*paths) -> list[str]:
+        out = []
+        for p in paths:
+            if p and p not in out:
+                out.append(p)
+        return out
+
     def list_prompt(include_policy: bool) -> str:
         policy_part = (
             '"policy_link": "L..." hoặc [x,y] của liên kết "Quy chế duyệt phiếu chi (PDF)", '
@@ -247,6 +254,7 @@ async def run_vision_workflow(
         )
         return (
             f"Đây là trang danh sách phiếu chi (có lưới tọa độ 100px và nhãn cam L1, L2...). "
+            f"KHÔNG chọn thanh địa chỉ trình duyệt ở y < 86. "
             f"Phòng ban mục tiêu: {target_dept!r}. "
             f"Chỉ liệt kê các phiếu đang ở trạng thái 'Chờ duyệt' (CD) thuộc ĐÚNG phòng ban {target_dept!r}; "
             "bỏ qua phòng ban khác và phiếu Đã duyệt/Từ chối. "
@@ -261,7 +269,7 @@ async def run_vision_workflow(
     try:
         screen = await call_helper(
             f"d1_gui.prepare_gui_screen(label='list_0', with_links=True, with_grid=True, "
-            f"work_dir={work_dir!r}, **{conn_kw!r})"
+            f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
         )
     except Exception:
         return False
@@ -305,7 +313,7 @@ async def run_vision_workflow(
     done: dict[str, dict] = {}
     attempted: set[str] = set()
     seen_list_hashes: set[str] = set()
-    nav_back_hint = list_info.get("back_to_list")
+    nav_back_pt: list[int] | None = _resolve_point(list_info.get("back_to_list"), screen.get("links") or {})
     pending_list_info = list_info
     list_screen = screen
     page_index = 0
@@ -315,20 +323,21 @@ async def run_vision_workflow(
         if pending_list_info is None:
             list_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen(label='list_p{page_index}', with_links=True, with_grid=True, "
-                f"work_dir={work_dir!r}, **{conn_kw!r})"
+                f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             pending_list_info = await observe(
                 list_prompt(include_policy=False),
                 [list_screen["annotated"]],
                 {"vouchers"},
             )
-            if pending_list_info.get("back_to_list"):
-                nav_back_hint = pending_list_info["back_to_list"]
+            resolved_back = _resolve_point(pending_list_info.get("back_to_list"), list_screen.get("links") or {})
+            if resolved_back:
+                nav_back_pt = resolved_back
         else:
             # Refresh current list after closing PDF; reuse turn 1 list_info and links when view did not change.
             refreshed_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen(label='list_p{page_index}_r', with_links=True, with_grid=True, "
-                f"compare_to={screen['path']!r}, work_dir={work_dir!r}, **{conn_kw!r})"
+                f"dedupe_rows=True, max_links=50, compare_to={screen['path']!r}, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             if refreshed_screen.get("same_view") or refreshed_screen["sha256"] == screen["sha256"]:
                 list_screen = screen
@@ -339,6 +348,9 @@ async def run_vision_workflow(
                     [list_screen["annotated"]],
                     {"vouchers"},
                 )
+                resolved_back = _resolve_point(pending_list_info.get("back_to_list"), list_screen.get("links") or {})
+                if resolved_back:
+                    nav_back_pt = resolved_back
 
         page_hash = list_screen["sha256"]
         next_page_ref = pending_list_info.get("next_page")
@@ -360,7 +372,7 @@ async def run_vision_workflow(
             if processed_on_page > 0:
                 list_screen = await call_helper(
                     f"d1_gui.prepare_gui_screen(label='list_p{page_index}_{idx_v}', with_links=True, with_grid=True, "
-                    f"work_dir={work_dir!r}, **{conn_kw!r})"
+                    f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
                 refreshed = await observe(
                     list_prompt(include_policy=False),
@@ -376,8 +388,9 @@ async def run_vision_workflow(
                     # Voucher disappeared or moved to another page; skip and let page audit verify.
                     continue
                 item = match
-                if refreshed.get("back_to_list"):
-                    nav_back_hint = refreshed["back_to_list"]
+                resolved_back = _resolve_point(refreshed.get("back_to_list"), list_screen.get("links") or {})
+                if resolved_back:
+                    nav_back_pt = resolved_back
 
             click_pt = _resolve_point(item.get("link"), list_screen.get("links") or {})
             if click_pt is None:
@@ -386,7 +399,8 @@ async def run_vision_workflow(
             det = await call_helper(
                 f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {click_pt[0]}, 'y': {click_pt[1]}}}], "
                 f"label={f'{code}_det'!r}, with_links=True, with_controls=True, with_grid=True, "
-                f"check_scroll=True, zoom_doc=True, max_links=15, work_dir={work_dir!r}, **{conn_kw!r})"
+                f"check_scroll=True, zoom_doc=True, compare_to={list_screen['path']!r}, max_links=15, "
+                f"work_dir={work_dir!r}, **{conn_kw!r})"
             )
             detail_images = [det["annotated"]]
             if det.get("bottom_annotated"):
@@ -434,17 +448,19 @@ async def run_vision_workflow(
             seen_dept = str(info.get("department") or "").strip()
             seen_status = _normalize_status(info.get("status"))
             if seen_code.casefold() != code.casefold() or d1_tools._norm_key(seen_dept) != d1_tools._norm_key(target_dept):
-                # Never act on a wrong voucher or wrong department.
-                await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
-                    f"label='{code}_skip', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
-                )
+                # Never act on a wrong voucher or wrong department; only navigate back if we actually left the list.
+                if not det.get("same_view"):
+                    await call_helper(
+                        f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
+                        f"label='{code}_skip', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                    )
                 continue
             if seen_status in ("approved", "rejected"):
-                await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
-                    f"label='{code}_already', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
-                )
+                if not det.get("same_view"):
+                    await call_helper(
+                        f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
+                        f"label='{code}_already', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                    )
                 continue
 
             decision, reason = compute_voucher_decision(info, policy)
@@ -506,19 +522,24 @@ async def run_vision_workflow(
             )
 
             async def _handle_confirm_and_read(screen_obj, stage_label):
+                confirm_path = None
+                imgs = _unique_paths(screen_obj.get("path"), screen_obj.get("annotated"))
                 data = await observe(
                     f"Kiểm tra màn hình sau khi bấm {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI ({reason})')} "
-                    f"cho phiếu {code} (các nút/ô nhập có nhãn cam K1, K2...). Nếu đang ở hộp thoại/trang 'Xác nhận' "
-                    "yêu cầu bấm xác nhận lần 2, đặt needs_confirm=true và trả nhãn 'K...' (hoặc [x,y]) của nút Xác nhận. "
+                    f"cho phiếu {code}. Ảnh đầu là ảnh gốc sạch không có nhãn che chữ; ảnh sau (nếu có) có nhãn cam K/L để chọn nút. "
+                    "Đọc trạng thái THỰC TẾ của phiếu từ dòng Trạng thái / Kết quả / thông báo vừa lưu trên ảnh gốc "
+                    "(KHÔNG đọc nhầm tab menu 'Chờ duyệt' ở thanh điều hướng). "
+                    "Nếu đang ở hộp thoại/trang 'Xác nhận' yêu cầu bấm xác nhận lần 2, đặt needs_confirm=true và trả nhãn 'K...' (hoặc [x,y]) của nút Xác nhận. "
                     "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                     'Trả JSON: {"needs_confirm": true/false, "confirm_point": "K..." hoặc "L..." hoặc [x,y] hoặc null, '
                     '"confirm_action": "approve"/"reject"/null, "code": "PC-...", '
                     '"status": "Chờ duyệt/Đã duyệt/Từ chối", "reason": "MA_LY_DO_HOAC_NULL", '
-                    '"back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
-                    [screen_obj["annotated"]],
+                    '"form_still_editable": true/false, "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
+                    imgs,
                     {"needs_confirm", "status"},
                 )
                 if data.get("needs_confirm"):
+                    confirm_path = screen_obj.get("path")
                     c_code = str(data.get("code") or "").strip()
                     if c_code and c_code.casefold() != code.casefold():
                         raise RuntimeError(f"Confirmation modal code mismatch: expected {code}, got {c_code}")
@@ -533,36 +554,75 @@ async def run_vision_workflow(
                         f"label={f'{code}_{stage_label}_conf'!r}, with_links=True, with_controls=True, with_grid=True, "
                         f"max_links=15, wait_after=0.35, work_dir={work_dir!r}, **{conn_kw!r})"
                     )
+                    conf_imgs = _unique_paths(screen_obj.get("path"), screen_obj.get("annotated"))
                     data = await observe(
                         f"Đọc lại kết quả đã lưu của phiếu {code}. "
+                        "Ảnh đầu là ảnh gốc sạch không có nhãn che chữ; ảnh sau (nếu có) có nhãn cam K/L để chọn nút. "
+                        "Đọc trạng thái THỰC TẾ từ dòng Trạng thái / Kết quả / thông báo vừa lưu (KHÔNG đọc nhầm tab menu 'Chờ duyệt'). "
                         "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                         'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
-                        '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
-                        [screen_obj["annotated"]],
+                        '"reason": "MA_LY_DO_HOAC_NULL", "form_still_editable": true/false, '
+                        '"back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
+                        conf_imgs,
                         {"status"},
                     )
-                return screen_obj, data
+                return screen_obj, data, confirm_path
 
-            after, check_data = await _handle_confirm_and_read(after, "p1")
+            async def _clean_recheck(label_suffix: str):
+                recheck_screen = await call_helper(
+                    f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Home']}}], "
+                    f"label={f'{code}_{label_suffix}'!r}, with_links=True, with_controls=True, with_grid=True, "
+                    f"check_scroll=True, max_links=15, wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
+                )
+                clean_imgs = _unique_paths(recheck_screen.get("path"), recheck_screen.get("bottom_path"))
+                if not clean_imgs:
+                    clean_imgs = _unique_paths(recheck_screen.get("annotated"))
+                data = await observe(
+                    f"Kiểm tra lại trạng thái hiện tại của phiếu {code} từ ảnh gốc sạch (phần trên và phần dưới nếu có). "
+                    "Đọc trạng thái THỰC TẾ từ dòng Trạng thái / Kết quả / thông báo vừa lưu (KHÔNG đọc nhầm tab menu 'Chờ duyệt'). "
+                    "Kiểm tra xem biểu mẫu Duyệt/Từ chối/Lưu còn thao tác được hay đã khóa/ẩn. "
+                    "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
+                    'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
+                    '"reason": "MA_LY_DO_HOAC_NULL", "form_still_editable": true/false, '
+                    '"back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
+                    clean_imgs,
+                    {"status"},
+                )
+                return recheck_screen, data
+
+            after, check_data, confirm_path = await _handle_confirm_and_read(after, "p1")
             actual_status = _normalize_status(check_data.get("status"))
             actual_reason = check_data.get("reason")
 
-            # Bounded safe retry ONLY when status is explicitly still pending (click missed, no write occurred).
-            if actual_status == "pending":
+            # Clean raw top+bottom recheck BEFORE retrying, preventing false retries when overlays hid saved status.
+            if not _status_matches(actual_status, actual_reason, decision, reason):
+                after, check_data = await _clean_recheck("recheck_pre")
+                actual_status = _normalize_status(check_data.get("status"))
+                actual_reason = check_data.get("reason")
+
+            # Bounded safe retry ONLY when status is explicitly still pending AND form is still editable.
+            if actual_status == "pending" and check_data.get("form_still_editable") is not False:
+                use_bottom = bool(want_bottom and after.get("scrolled") and after.get("bottom_annotated"))
+                retry_img = after["bottom_annotated"] if use_bottom else after["annotated"]
+                retry_links = (after.get("bottom_links") or after.get("links") or {}) if use_bottom else (after.get("links") or {})
                 retry_info = await observe(
                     f"Phiếu {code} VẪN đang 'Chờ duyệt' (cú bấm trước có thể trượt nút). "
                     f"Hãy chọn ĐÚNG nhãn cam 'K...' (hoặc [x,y]) để {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI với mã lý do {reason}')}. "
                     'Trả JSON: {"action_point": "K..." hoặc [x,y], '
                     '"reason_input_point": "K..." hoặc [x,y] hoặc null, '
                     '"reason_already_filled": true/false}.',
-                    [after["annotated"]],
+                    [retry_img],
                     {"action_point"},
                 )
-                r_pt = _resolve_point(retry_info.get("action_point"), after.get("links") or {})
+                r_pt = _resolve_point(retry_info.get("action_point"), retry_links)
                 if r_pt:
                     r_actions = []
+                    if use_bottom and not after.get("bottom_path"):
+                        r_actions.append({"type": "key", "keys": ["End"]})
+                    elif want_bottom and not after.get("scrolled"):
+                        r_actions.append({"type": "key", "keys": ["End"]})
                     if decision == "reject" and not retry_info.get("reason_already_filled"):
-                        r_inp = _resolve_point(retry_info.get("reason_input_point"), after.get("links") or {})
+                        r_inp = _resolve_point(retry_info.get("reason_input_point"), retry_links)
                         if r_inp:
                             r_actions.extend([
                                 {"type": "click", "x": r_inp[0], "y": r_inp[1]},
@@ -575,27 +635,15 @@ async def run_vision_workflow(
                         f"with_links=True, with_controls=True, with_grid=True, max_links=15, wait_after=0.35, "
                         f"work_dir={work_dir!r}, **{conn_kw!r})"
                     )
-                    after, check_data = await _handle_confirm_and_read(after, "p2")
+                    after, check_data, retry_confirm = await _handle_confirm_and_read(after, "p2")
+                    if retry_confirm:
+                        confirm_path = retry_confirm
                     actual_status = _normalize_status(check_data.get("status"))
                     actual_reason = check_data.get("reason")
-
-            if not _status_matches(actual_status, actual_reason, decision, reason):
-                scrolled_top = await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Home']}}], "
-                    f"label={f'{code}_recheck'!r}, with_links=True, with_controls=True, with_grid=True, "
-                    f"max_links=15, wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
-                )
-                check_data = await observe(
-                    f"Kiểm tra lại trạng thái hiện tại của phiếu {code}. "
-                    "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
-                    'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
-                    '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
-                    [scrolled_top["annotated"]],
-                    {"status"},
-                )
-                actual_status = _normalize_status(check_data.get("status"))
-                actual_reason = check_data.get("reason")
-                after = scrolled_top
+                    if not _status_matches(actual_status, actual_reason, decision, reason):
+                        after, check_data = await _clean_recheck("recheck")
+                        actual_status = _normalize_status(check_data.get("status"))
+                        actual_reason = check_data.get("reason")
 
             if not _status_matches(actual_status, actual_reason, decision, reason):
                 raise RuntimeError(
@@ -609,19 +657,33 @@ async def run_vision_workflow(
             done[code] = {"decision": decision, "amount": int(amount), "reason": reason}
             processed_on_page += 1
 
-            # Return to the list view cleanly.
-            back_ref = check_data.get("back_to_list_point") or nav_back_hint
-            back_pt = _resolve_point(back_ref, after.get("links") or {})
+            # Verified return to the list view (never get stuck on detail or confirmation page).
+            detail_paths = _unique_paths(after.get("path"), det.get("path"), confirm_path)
+            back_pt = _resolve_point(check_data.get("back_to_list_point"), after.get("links") or {})
+            left_detail = False
             if back_pt:
-                await call_helper(
+                b_res = await call_helper(
                     f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {back_pt[0]}, 'y': {back_pt[1]}}}], "
-                    f"label={f'{code}_back'!r}, with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                    f"label={f'{code}_back'!r}, with_links=False, with_grid=False, "
+                    f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
-            else:
-                await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
-                    f"label={f'{code}_back'!r}, with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
+                left_detail = bool(b_res.get("viewport_changed")) and not bool(b_res.get("same_view"))
+            if not left_detail and nav_back_pt and nav_back_pt != back_pt:
+                b_res = await call_helper(
+                    f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {nav_back_pt[0]}, 'y': {nav_back_pt[1]}}}], "
+                    f"label={f'{code}_back_nav'!r}, with_links=False, with_grid=False, "
+                    f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
+                left_detail = bool(b_res.get("viewport_changed")) and not bool(b_res.get("same_view"))
+            if not left_detail:
+                for step_back in range(1, 4):
+                    b_res = await call_helper(
+                        f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['alt', 'Left']}}], "
+                        f"label={f'{code}_back_hist_{step_back}'!r}, with_links=False, with_grid=False, "
+                        f"compare_to={detail_paths!r}, work_dir={work_dir!r}, **{conn_kw!r})"
+                    )
+                    if not b_res.get("viewport_changed") or not b_res.get("same_view"):
+                        break
 
         seen_list_hashes.add(page_hash)
         # Check if we need to advance to a next page.
@@ -629,7 +691,7 @@ async def run_vision_workflow(
             # Re-verify current page has no remaining pending target rows before leaving it.
             list_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen(label='list_audit_p{page_index}', with_links=True, with_grid=True, "
-                f"work_dir={work_dir!r}, **{conn_kw!r})"
+                f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             audit_info = await observe(
                 list_prompt(include_policy=False),
@@ -653,7 +715,7 @@ async def run_vision_workflow(
             next_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {next_pt[0]}, 'y': {next_pt[1]}}}], "
                 f"label='list_next_{page_index + 1}', with_links=True, with_grid=True, "
-                f"work_dir={work_dir!r}, **{conn_kw!r})"
+                f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             if next_screen["sha256"] not in seen_list_hashes and (
                 next_screen["viewport_changed"] or next_screen["sha256"] != list_screen["sha256"]
@@ -666,15 +728,16 @@ async def run_vision_workflow(
                     [list_screen["annotated"]],
                     {"vouchers"},
                 )
-                if pending_list_info.get("back_to_list"):
-                    nav_back_hint = pending_list_info["back_to_list"]
+                resolved_back = _resolve_point(pending_list_info.get("back_to_list"), list_screen.get("links") or {})
+                if resolved_back:
+                    nav_back_pt = resolved_back
                 continue
             break
 
         pg_screen = await call_helper(
             f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Page_Down']}}], "
             f"label='list_pgdn_{page_index + 1}', with_links=True, with_grid=True, "
-            f"work_dir={work_dir!r}, **{conn_kw!r})"
+            f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
         )
         if pg_screen["sha256"] not in seen_list_hashes and (
             pg_screen["viewport_changed"] or pg_screen["sha256"] != list_screen["sha256"]
@@ -687,8 +750,9 @@ async def run_vision_workflow(
                 [list_screen["annotated"]],
                 {"vouchers"},
             )
-            if pending_list_info.get("back_to_list"):
-                nav_back_hint = pending_list_info["back_to_list"]
+            resolved_back = _resolve_point(pending_list_info.get("back_to_list"), list_screen.get("links") or {})
+            if resolved_back:
+                nav_back_pt = resolved_back
             continue
         break
 
