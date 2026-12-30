@@ -153,6 +153,100 @@ class MockMultiPageDesktop:
 
 
 class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dropdown_pair_audits_once_then_writes_exact_report(self):
+        import ast
+
+        instruction = "Hãy xử lý **tất cả phiếu chi của Phòng Kế toán** đang chờ duyệt."
+        codes = ["PC-8101", "PC-8102"]
+        writes = []
+        audits = []
+        screen = dict(path="list", annotated="panel", links={"L1": [100, 150], "R1": [60, 350],
+                      "R2": [60, 382]}, sha256="initial", same_view=True, row_unchanged=False)
+        reads = iter([
+            dict(policy_link="L1", vouchers=[dict(code=c, link=f"R{i}") for i, c in enumerate(codes, 1)]),
+            dict(limit=800, director_required_above=400, valid_codes=["NO_DIRECTOR"],
+                 reasons=dict(missing_director="NO_DIRECTOR", missing_stamp="NO_DIRECTOR")),
+            *(item for i, code in enumerate(codes) for item in (
+                dict(code=code, department="Phòng Kế toán", status="CD", amount=401-i,
+                     has_head_signature=True, has_director_signature=False, has_director_stamp=False,
+                     extra_violation="NO_DIRECTOR", ui_mode="buttons", action_on_bottom=True,
+                     status_select_point="K4", reason_input_point="K5", save_point="K2"),
+                dict(code=code, status="TC" if not i else "DD", needs_confirm=False,
+                     reason="NO_DIRECTOR" if not i else None),
+            )),
+        ])
+
+        async def read_fn(content):
+            return json.dumps(next(reads))
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", args["path"]
+            code = args["code"]
+            data = screen
+            if "open_policy_pdf_pages" in code:
+                data = dict(opened_visually=True, page_paths=["pdf"])
+            elif "_det'" in code:
+                data = dict(screen, scrolled=True, bottom_annotated="bottom",
+                            bottom_links={"K2": [64, 530], "K4": [60, 600], "K5": [440, 600]})
+            elif "_after'" in code:
+                self.assertIn("read_selection=True", code)
+                writes.append("reject" if "'keys': ['End']" in code else "approve")
+                data = dict(screen, selection="crop", return_link=[60, 220])
+            elif "_back'" in code:
+                data = dict(screen, viewport_changed=True, same_view=False)
+            elif "row_reference=" in code:
+                data = dict(screen, row_unchanged=True)
+            elif "scan_pending_pages" in code:
+                audits.append(code)
+                data = dict(complete=True, pages=3)
+            elif "finalize_gui_report" in code:
+                call = ast.parse(code).body[-1].value.args[0].args[0]
+                data = d1_gui.finalize_gui_report(ast.literal_eval(call.args[0]), answer_path=out,
+                                                  instruction=instruction, work_dir=tmp)
+            return "exit_code: 0\nstdout:\n" + json.dumps(data), None
+
+        with TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "answer.json")
+            await d1_gui_runner.run_vision_workflow(instruction, tmp, fake_tool, read_fn, answer_path=out)
+            self.assertEqual(writes, ["reject", "approve"])
+            self.assertEqual(len(audits), 1)
+            self.assertEqual(json.loads(Path(out).read_text()), {
+                "da_duyet": [codes[1]], "tu_choi": {codes[0]: "NO_DIRECTOR"}, "tong_tien_duyet": 400,
+            })
+
+    def test_mislabeled_buttons_use_complete_dropdown_on_one_view(self):
+        info = dict(ui_mode="buttons", action_on_bottom=True, status_select_point="K4",
+                    reason_input_point="K5", save_point="K2", reject_point=None)
+        det = dict(scrolled=True, links={"K2": [60, 142]},
+                   bottom_links={"K2": [66, 534], "K4": [59, 604], "K5": [444, 604]})
+        actions, bottom, dropdown = d1_gui_runner._voucher_actions(info, det, "reject", "MISSING")
+        self.assertTrue(dropdown)
+        self.assertTrue(bottom)
+        self.assertEqual([(a["x"], a["y"]) for a in actions if a["type"] == "click"],
+                         [(59, 604), (444, 604), (66, 534)])
+        self.assertEqual(actions[1]["keys"], ["End"])
+        self.assertEqual(actions[-2]["text"], "MISSING")
+        info["action_on_bottom"] = False
+        actions, bottom, dropdown = d1_gui_runner._voucher_actions(info, det, "approve", None)
+        self.assertTrue(dropdown)
+        self.assertTrue(bottom)
+        self.assertEqual(actions[1]["keys"], ["Down"])
+        self.assertEqual(actions[-1]["y"], 534)
+        del det["bottom_links"]["K2"]
+        with self.assertRaisesRegex(RuntimeError, "one viewport"):
+            d1_gui_runner._voucher_actions(info, det, "reject", "MISSING")
+
+    def test_mislabeled_dropdown_uses_distinct_buttons(self):
+        info = dict(ui_mode="dropdown", status_select_point="K1", save_point="K1",
+                    reject_point="K3", reason_input_point="K2")
+        det = dict(links={"K1": [120, 180], "K2": [240, 180], "K3": [300, 180]})
+        actions, bottom, dropdown = d1_gui_runner._voucher_actions(info, det, "reject", "LIMIT")
+        self.assertFalse(dropdown)
+        self.assertFalse(bottom)
+        self.assertEqual(actions[-1], {"type": "click", "x": 300, "y": 180})
+        self.assertNotIn(["End"], [a.get("keys") for a in actions])
+
     def test_compute_voucher_decision_rules_and_priority(self):
         policy = {
             "limit": 10_000_000,
@@ -912,6 +1006,25 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 result = d1_gui.scan_pending_pages(sample, [47, 220], work_dir=tmp)
             self.assertTrue(result["complete"])
 
+            # A changing clock or browser toolbar can trip viewport_changed at the bottom.
+            def scroll(action, *, save_path, **kwargs):
+                self.assertEqual(action["keys"], ["Page_Down"])
+                table(save_path, approved=True)
+                with Image.open(save_path) as im:
+                    ImageDraw.Draw(im).rectangle((0, 0, 500, 40), fill="gray")
+                    im.save(save_path)
+                return {"viewport_changed": True}
+
+            gc.act = scroll
+            with patch.object(d1_gui, "_make_gui_client", return_value=gc):
+                result = d1_gui.scan_pending_pages(sample, [47, 220], work_dir=tmp)
+            self.assertEqual(result, {"complete": True, "pages": 1, "scanned": 1})
+
+    def test_form_never_uses_chromium_tab_as_save(self):
+        info = dict(ui_mode="dropdown", status_select_point="K2", save_point=[156, 19])
+        with self.assertRaisesRegex(RuntimeError, "one viewport"):
+            d1_gui_runner._voucher_actions(info, {"links": {"K2": [52, 607]}}, "approve", None)
+
     def test_detect_doc_red_ink(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1143,6 +1256,8 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                     "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
                 }), None
             if "label='PC-4526_after'" in code:
+                self.assertIn("'keys': ['End']", code)
+                self.assertIn("read_selection=True", code)
                 events.append("write_once")
                 return "exit_code: 0\nstdout:\n" + json.dumps({
                     "path": "/tmp/after_raw.png", "annotated": "/tmp/after_ann.png", "sha256": "ha",
@@ -1193,7 +1308,7 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 return json.dumps({
                     "code": "PC-4526", "department": "Phòng Kế toán", "status": "Chờ duyệt",
                     "amount": 12_500_000, "has_head_signature": True, "has_director_signature": False,
-                    "has_director_stamp": False, "ui_mode": "dropdown", "action_on_bottom": False,
+                    "has_director_stamp": False, "ui_mode": "buttons", "action_on_bottom": False,
                     "status_select_point": "K2", "reason_input_point": "K3", "save_point": "K1",
                 })
             if "Kiểm tra màn hình sau khi bấm" in text:
