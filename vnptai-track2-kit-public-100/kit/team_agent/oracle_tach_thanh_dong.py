@@ -35,9 +35,9 @@ def is_cancelled_note(note):
     # Explicit keep / non-cancel overrides
     if re.search(r"\b(khong huy|khong rut|da giao|giu lai|thuyet phuc giu|van giao|khong bo)\b", plain):
         return False
-    if re.search(r"\b(huy|da rut|khach bo|bo -|khong chot|khong thanh|doi y|dung theo|khong nhan)\b", plain):
+    if re.search(r"\b(huy|da rut|khach bo|khong chot|khong thanh|doi y|dung theo|khong nhan)\b", plain):
         return True
-    if re.fullmatch(r"bo", plain):
+    if re.match(r"bo(?:$|\s*[-–—])", plain):
         return True
     return False
 

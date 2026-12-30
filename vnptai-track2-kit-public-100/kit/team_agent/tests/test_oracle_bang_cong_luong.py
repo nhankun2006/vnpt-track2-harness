@@ -20,6 +20,11 @@ class TestBangCongLuong(unittest.TestCase):
         self.assertEqual(p1["resp_allowance"], Decimal("800000"))
         self.assertEqual(p0["holidays"], {(1, 1), (4, 30), (5, 1), (9, 1), (9, 2)})
 
+    def test_dependent_deduction_across_page_break(self):
+        for sign in ("−", "-"):
+            policy = solver.parse_policy(f"{sign}\n7.500.000 đồng cho mỗi người phụ thuộc")
+            self.assertEqual(policy["dependent_deduction"], Decimal("7500000"))
+
     def test_progressive_tax(self):
         self.assertEqual(solver.progressive_tax(Decimal(0)), Decimal(0))
         self.assertEqual(solver.progressive_tax(Decimal("5000000")), Decimal("250000"))

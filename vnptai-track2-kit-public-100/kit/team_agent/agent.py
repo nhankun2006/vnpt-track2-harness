@@ -36,7 +36,7 @@ from team_agent import oracle_doi_chieu_nhap_kho as receipts
 from team_agent.guidance import feedback
 from team_agent import oracle_tra_danh_sach as purchases, oracle_trich_cong_van as letters
 from team_agent.oracle_routes import Route, identify
-from team_agent import d6_gui
+from team_agent import d2_gui, d6_gui
 from team_agent.runtime import SKILLS, TaskRuntime
 from team_agent.trajectory import to_atif
 
@@ -1322,9 +1322,9 @@ class TeamAgent(BaseAgent):
                 if not result.startswith("exit_code: 0\n") or "D6 verified" not in result:
                     raise RuntimeError("D6 verification failed, check last write before retry")
                 return
-            if (route and route.family in d6_gui.FAMILIES
+            if (route and route.family in d6_gui.FAMILIES | d2_gui.FAMILIES
                     and {"requests", "PIL"}.issubset(self._runtime.libraries)):
-                tool = self._oracle_tool("d6", route, environment, deadline, steps)
+                tool = self._oracle_tool(route.family[:2], route, environment, deadline, steps)
 
                 async def read_screen(content):
                     allowed = os.environ.get("VNPTAI_MODELS", "").split(",")
@@ -1335,7 +1335,8 @@ class TeamAgent(BaseAgent):
                                      messages=[{"role": "user", "content": content}])
                     return record["content"]
 
-                if await d6_gui.run(route.family, instruction, self._runtime.root, tool, read_screen):
+                gui = d2_gui if route.family in d2_gui.FAMILIES else d6_gui
+                if await gui.run(route.family, instruction, self._runtime.root, tool, read_screen):
                     return
             if (route and route.family in d3_batches.FAMILIES
                     and {"PIL", "pypdf", "openpyxl"}.issubset(self._runtime.libraries)
