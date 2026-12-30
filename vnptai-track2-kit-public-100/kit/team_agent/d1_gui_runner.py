@@ -257,8 +257,9 @@ async def run_vision_workflow(
         return False
 
     policy = await observe(
-        "Đọc toàn bộ quy chế duyệt phiếu chi (tất cả trang ảnh). "
-        "Trích hạn mức duyệt, thứ tự ưu tiên xét lỗi, và TẤT CẢ mã lý do từ chối viết hoa. "
+        "Đọc KỸ toàn bộ tất cả điều khoản trên MỌI trang quy chế duyệt phiếu chi (đặc biệt: hạn mức, "
+        "yêu cầu chữ ký trưởng bộ phận, chữ ký giám đốc, con dấu đỏ giám đốc, thứ tự ưu tiên xét lỗi "
+        "và TẤT CẢ mã lý do từ chối viết hoa). "
         'Trả JSON: {"limit": 0, "limit_inclusive": true, '
         '"reasons": {"over_limit": "MA_LY_DO_HOAC_NULL", "missing_head": "MA_LY_DO_HOAC_NULL", '
         '"missing_director": "MA_LY_DO_HOAC_NULL", "missing_stamp": "MA_LY_DO_HOAC_NULL"}, '
@@ -296,12 +297,12 @@ async def run_vision_workflow(
             if pending_list_info.get("back_to_list"):
                 nav_back_hint = pending_list_info["back_to_list"]
         else:
-            # Refresh current list after closing PDF to guarantee fresh links/hash.
+            # Refresh current list after closing PDF; reuse turn 1 list_info when view did not change.
             list_screen = await call_helper(
                 f"d1_gui.prepare_gui_screen(label='list_p{page_index}_r', with_links=True, with_grid=True, "
-                f"work_dir={work_dir!r}, **{conn_kw!r})"
+                f"compare_to={screen['path']!r}, work_dir={work_dir!r}, **{conn_kw!r})"
             )
-            if list_screen["sha256"] != screen["sha256"]:
+            if not list_screen.get("same_view") and list_screen["sha256"] != screen["sha256"]:
                 pending_list_info = await observe(
                     list_prompt(include_policy=False),
                     [list_screen["annotated"]],
@@ -353,8 +354,8 @@ async def run_vision_workflow(
 
             det = await call_helper(
                 f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {click_pt[0]}, 'y': {click_pt[1]}}}], "
-                f"label={f'{code}_det'!r}, with_links=False, with_grid=True, check_scroll=True, zoom_doc=True, "
-                f"work_dir={work_dir!r}, **{conn_kw!r})"
+                f"label={f'{code}_det'!r}, with_links=True, with_controls=True, with_grid=True, "
+                f"check_scroll=True, zoom_doc=True, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             detail_images = [det["annotated"]]
             if det.get("bottom_annotated"):
@@ -365,19 +366,21 @@ async def run_vision_workflow(
             summary = str(policy.get("rules_summary") or "")
             valid_codes = list(policy.get("valid_codes") or [])
             info = await observe(
-                f"Đọc chi tiết phiếu chi {code} (ảnh 1 là phần trên, ảnh sau là phần dưới/phóng to chứng từ). "
+                f"Đọc chi tiết phiếu chi {code} (ảnh 1 là phần trên, ảnh sau là phần dưới/phóng to chứng từ; "
+                "các nút và ô nhập đã được đánh nhãn cam K1, K2... và link xanh L1, L2...). "
                 f"Quy chế tóm tắt: {summary}. Các mã lỗi hợp lệ: {valid_codes}. "
                 "Kiểm tra kỹ chữ ký trưởng bộ phận, chữ ký giám đốc và con dấu đỏ giám đốc trên ảnh chứng từ "
                 "(khung viền đỏ hoặc chữ ký không kèm dấu đỏ KHÔNG tính là có dấu). "
+                "ƯU TIÊN trả nhãn 'K...' (ví dụ 'K3') cho các nút/ô nhập có nhãn cam; chỉ dùng [x,y] nếu không có nhãn K. "
                 'Trả JSON: {"code": "PC-...", "department": "tên phòng ban", "status": "Chờ duyệt/Đã duyệt/Từ chối", '
                 '"amount": 0, "doc_amount": 0, '
                 '"has_head_signature": true/false/null, "has_director_signature": true/false/null, '
                 '"has_director_stamp": true/false/null, "extra_violation": "MA_LY_DO_HOAC_NULL", '
                 '"ui_mode": "buttons" hoặc "dropdown", '
                 '"action_on_bottom": true nếu nút Duyệt/Từ chối/Lưu nằm ở ảnh cuộn dưới, false nếu ở ảnh trên, '
-                '"approve_point": [x,y] hoặc null, "reject_point": [x,y] hoặc null, '
-                '"reason_input_point": [x,y] hoặc null, "status_select_point": [x,y] hoặc null, '
-                '"save_point": [x,y] hoặc null}.',
+                '"approve_point": "K..." hoặc [x,y] hoặc null, "reject_point": "K..." hoặc [x,y] hoặc null, '
+                '"reason_input_point": "K..." hoặc [x,y] hoặc null, "status_select_point": "K..." hoặc [x,y] hoặc null, '
+                '"save_point": "K..." hoặc [x,y] hoặc null}.',
                 detail_images,
                 {"code", "department", "status", "amount"},
             )
@@ -400,16 +403,22 @@ async def run_vision_workflow(
                 continue
 
             decision, reason = compute_voucher_decision(info, policy)
-            actions = []
             want_bottom = bool(info.get("action_on_bottom"))
+            primary_controls = (det.get("bottom_links") or det.get("links") or {}) if (want_bottom and det.get("scrolled")) else (det.get("links") or {})
+            fallback_controls = det.get("links") or {} if (want_bottom and det.get("scrolled")) else (det.get("bottom_links") or {})
+
+            def _ctrl_pt(ref):
+                return _resolve_point(ref, primary_controls) or _resolve_point(ref, fallback_controls)
+
+            actions = []
             if want_bottom and not det.get("scrolled"):
                 actions.append({"type": "key", "keys": ["End"]})
             elif not want_bottom and det.get("scrolled"):
                 actions.append({"type": "key", "keys": ["Home"]})
 
             if info.get("ui_mode") == "dropdown" and info.get("status_select_point") and info.get("save_point"):
-                sel_pt = _resolve_point(info.get("status_select_point"), {})
-                save_pt = _resolve_point(info.get("save_point"), {})
+                sel_pt = _ctrl_pt(info.get("status_select_point"))
+                save_pt = _ctrl_pt(info.get("save_point"))
                 if not sel_pt or not save_pt:
                     raise RuntimeError(f"Missing dropdown coordinates for {code}")
                 actions.extend([
@@ -418,7 +427,7 @@ async def run_vision_workflow(
                     {"type": "key", "keys": ["Return"]},
                 ])
                 if decision == "reject":
-                    inp_pt = _resolve_point(info.get("reason_input_point"), {})
+                    inp_pt = _ctrl_pt(info.get("reason_input_point"))
                     if not inp_pt:
                         raise RuntimeError(f"Missing reason input coordinate for {code}")
                     actions.extend([
@@ -428,13 +437,13 @@ async def run_vision_workflow(
                     ])
                 actions.append({"type": "click", "x": save_pt[0], "y": save_pt[1]})
             elif decision == "approve":
-                app_pt = _resolve_point(info.get("approve_point"), {})
+                app_pt = _ctrl_pt(info.get("approve_point"))
                 if not app_pt:
                     raise RuntimeError(f"Missing approve button coordinate for {code}")
                 actions.append({"type": "click", "x": app_pt[0], "y": app_pt[1]})
             else:
-                inp_pt = _resolve_point(info.get("reason_input_point"), {})
-                rej_pt = _resolve_point(info.get("reject_point"), {})
+                inp_pt = _ctrl_pt(info.get("reason_input_point"))
+                rej_pt = _ctrl_pt(info.get("reject_point"))
                 if not inp_pt or not rej_pt:
                     raise RuntimeError(f"Missing reject input/button coordinates for {code}")
                 actions.extend([
@@ -447,49 +456,87 @@ async def run_vision_workflow(
             attempted.add(code)
             after = await call_helper(
                 f"d1_gui.prepare_gui_screen({actions!r}, label={f'{code}_after'!r}, "
-                f"with_links=True, with_grid=True, wait_after=0.35, work_dir={work_dir!r}, **{conn_kw!r})"
+                f"with_links=True, with_controls=True, with_grid=True, wait_after=0.35, "
+                f"work_dir={work_dir!r}, **{conn_kw!r})"
             )
-            check_data = await observe(
-                f"Kiểm tra màn hình sau khi bấm {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI ({reason})')} "
-                f"cho phiếu {code}. Nếu đang ở hộp thoại/trang 'Xác nhận' yêu cầu bấm xác nhận lần 2, "
-                "đặt needs_confirm=true và trả tọa độ confirm_point. "
-                'Trả JSON: {"needs_confirm": true/false, "confirm_point": [x,y] hoặc "L..." hoặc null, '
-                '"confirm_action": "approve"/"reject"/null, "code": "PC-...", '
-                '"status": "Chờ duyệt/Đã duyệt/Từ chối", "reason": "MA_LY_DO_HOAC_NULL", '
-                '"back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
-                [after["annotated"]],
-                {"needs_confirm", "status"},
-            )
-            if check_data.get("needs_confirm"):
-                c_code = str(check_data.get("code") or "").strip()
-                if c_code and c_code.casefold() != code.casefold():
-                    raise RuntimeError(f"Confirmation modal code mismatch: expected {code}, got {c_code}")
-                c_action = check_data.get("confirm_action")
-                if c_action in ("approve", "reject") and c_action != decision:
-                    raise RuntimeError(f"Confirmation modal action mismatch for {code}: expected {decision}, got {c_action}")
-                c_pt = _resolve_point(check_data.get("confirm_point"), after.get("links") or {})
-                if not c_pt:
-                    raise RuntimeError(f"Missing confirm button coordinate for {code}")
-                after = await call_helper(
-                    f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {c_pt[0]}, 'y': {c_pt[1]}}}], "
-                    f"label={f'{code}_confirmed'!r}, with_links=True, with_grid=True, wait_after=0.35, "
-                    f"work_dir={work_dir!r}, **{conn_kw!r})"
-                )
-                check_data = await observe(
-                    f"Đọc lại kết quả đã lưu của phiếu {code}. "
-                    'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
-                    '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
-                    [after["annotated"]],
-                    {"status"},
-                )
 
+            async def _handle_confirm_and_read(screen_obj, stage_label):
+                data = await observe(
+                    f"Kiểm tra màn hình sau khi bấm {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI ({reason})')} "
+                    f"cho phiếu {code} (các nút/ô nhập có nhãn cam K1, K2...). Nếu đang ở hộp thoại/trang 'Xác nhận' "
+                    "yêu cầu bấm xác nhận lần 2, đặt needs_confirm=true và trả nhãn 'K...' (hoặc [x,y]) của nút Xác nhận. "
+                    'Trả JSON: {"needs_confirm": true/false, "confirm_point": "K..." hoặc "L..." hoặc [x,y] hoặc null, '
+                    '"confirm_action": "approve"/"reject"/null, "code": "PC-...", '
+                    '"status": "Chờ duyệt/Đã duyệt/Từ chối", "reason": "MA_LY_DO_HOAC_NULL", '
+                    '"back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
+                    [screen_obj["annotated"]],
+                    {"needs_confirm", "status"},
+                )
+                if data.get("needs_confirm"):
+                    c_code = str(data.get("code") or "").strip()
+                    if c_code and c_code.casefold() != code.casefold():
+                        raise RuntimeError(f"Confirmation modal code mismatch: expected {code}, got {c_code}")
+                    c_action = data.get("confirm_action")
+                    if c_action in ("approve", "reject") and c_action != decision:
+                        raise RuntimeError(f"Confirmation modal action mismatch for {code}: expected {decision}, got {c_action}")
+                    c_pt = _resolve_point(data.get("confirm_point"), screen_obj.get("links") or {})
+                    if not c_pt:
+                        raise RuntimeError(f"Missing confirm button coordinate for {code}")
+                    screen_obj = await call_helper(
+                        f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {c_pt[0]}, 'y': {c_pt[1]}}}], "
+                        f"label={f'{code}_{stage_label}_conf'!r}, with_links=True, with_controls=True, with_grid=True, "
+                        f"wait_after=0.35, work_dir={work_dir!r}, **{conn_kw!r})"
+                    )
+                    data = await observe(
+                        f"Đọc lại kết quả đã lưu của phiếu {code}. "
+                        'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
+                        '"reason": "MA_LY_DO_HOAC_NULL", "back_to_list_point": "L..." hoặc [x,y] hoặc null}.',
+                        [screen_obj["annotated"]],
+                        {"status"},
+                    )
+                return screen_obj, data
+
+            after, check_data = await _handle_confirm_and_read(after, "p1")
             actual_status = _normalize_status(check_data.get("status"))
             actual_reason = check_data.get("reason")
+
+            # Bounded safe retry ONLY when status is explicitly still pending (click missed, no write occurred).
+            if actual_status == "pending":
+                retry_info = await observe(
+                    f"Phiếu {code} VẪN đang 'Chờ duyệt' (cú bấm trước có thể trượt nút). "
+                    f"Hãy chọn ĐÚNG nhãn cam 'K...' (hoặc [x,y]) để {('DUYỆT' if decision == 'approve' else f'TỪ CHỐI với mã lý do {reason}')}. "
+                    'Trả JSON: {"action_point": "K..." hoặc [x,y], '
+                    '"reason_input_point": "K..." hoặc [x,y] hoặc null, '
+                    '"reason_already_filled": true/false}.',
+                    [after["annotated"]],
+                    {"action_point"},
+                )
+                r_pt = _resolve_point(retry_info.get("action_point"), after.get("links") or {})
+                if r_pt:
+                    r_actions = []
+                    if decision == "reject" and not retry_info.get("reason_already_filled"):
+                        r_inp = _resolve_point(retry_info.get("reason_input_point"), after.get("links") or {})
+                        if r_inp:
+                            r_actions.extend([
+                                {"type": "click", "x": r_inp[0], "y": r_inp[1]},
+                                {"type": "key", "keys": ["ctrl", "a"]},
+                                {"type": "type", "text": reason},
+                            ])
+                    r_actions.append({"type": "click", "x": r_pt[0], "y": r_pt[1]})
+                    after = await call_helper(
+                        f"d1_gui.prepare_gui_screen({r_actions!r}, label={f'{code}_retry'!r}, "
+                        f"with_links=True, with_controls=True, with_grid=True, wait_after=0.35, "
+                        f"work_dir={work_dir!r}, **{conn_kw!r})"
+                    )
+                    after, check_data = await _handle_confirm_and_read(after, "p2")
+                    actual_status = _normalize_status(check_data.get("status"))
+                    actual_reason = check_data.get("reason")
+
             if not _status_matches(actual_status, actual_reason, decision, reason):
                 scrolled_top = await call_helper(
                     f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Home']}}], "
-                    f"label={f'{code}_recheck'!r}, with_links=True, with_grid=True, wait_after=0.25, "
-                    f"work_dir={work_dir!r}, **{conn_kw!r})"
+                    f"label={f'{code}_recheck'!r}, with_links=True, with_controls=True, with_grid=True, "
+                    f"wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
                 check_data = await observe(
                     f"Kiểm tra lại trạng thái hiện tại của phiếu {code}. "

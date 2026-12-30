@@ -341,6 +341,97 @@ def detect_layout(path, *, listing=False, links=()):
     return {field_id: list(box) for field_id, box in cached.items()}
 
 
+def _box_iou(a, b):
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+    if not inter:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def detect_form_controls(path, *, max_controls=30):
+    """Detect interactive buttons, inputs, and selects (K1..Kn) from a desktop screenshot."""
+    import numpy as np
+
+    gray = pixels(path)
+    height, width = gray.shape
+    x0_b, x1_b = _content_x_bounds(gray)
+    content_w = max(1, x1_b - x0_b)
+    candidates = []
+
+    # Source A: filled colored buttons from layout detector (B*).
+    layout = detect_layout(path, listing=False)
+    for key, box in layout.items():
+        if not key.startswith("B"):
+            continue
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if 24 <= bw <= 460 and 16 <= bh <= 56:
+            candidates.append([int(box[0]), int(box[1]), int(box[2]), int(box[3])])
+
+    # Source B: bordered rectangular <input>, <select>, and native gray <button> controls.
+    step = max(1, min(4, content_w))
+    bg = np.median(gray[:, x0_b:x1_b:step], axis=1).astype(np.int16)
+    canvas_bg = int(np.median(bg[height // 10:max(height // 10 + 1, (9 * height) // 10)]))
+    for rtop, rbot in _runs(np.abs(bg - canvas_bg) >= 24, gap=0):
+        if rbot - rtop <= 4:
+            bg[rtop:rbot] = canvas_bg
+    border = np.abs(gray.astype(np.int16) - bg[:, None]) >= 28
+
+    horiz_by_y = {}
+    for y in range(height):
+        segs = [
+            (x0_b + l, x0_b + r)
+            for l, r in _runs(border[y, x0_b:x1_b], gap=0)
+            if 36 <= r - l <= 520
+        ]
+        if segs:
+            horiz_by_y[y] = segs
+
+    for y_top, top_segs in sorted(horiz_by_y.items()):
+        for x_l, x_r in top_segs:
+            for y_bot in range(y_top + 18, min(height, y_top + 53)):
+                bot_segs = horiz_by_y.get(y_bot)
+                if not bot_segs:
+                    continue
+                matched = False
+                for bx_l, bx_r in bot_segs:
+                    if abs(bx_l - x_l) > 4 or abs(bx_r - x_r) > 4:
+                        continue
+                    xl = max(0, min(x_l, bx_l))
+                    xr = min(width, max(x_r, bx_r))
+                    left_cov = border[y_top:y_bot + 1, max(0, xl - 1):min(width, xl + 3)].any(axis=1).mean()
+                    right_cov = border[y_top:y_bot + 1, max(0, xr - 3):min(width, xr + 1)].any(axis=1).mean()
+                    if left_cov >= 0.70 and right_cov >= 0.70:
+                        inner = gray[y_top + 2:max(y_top + 3, y_bot - 1), xl + 2:max(xl + 3, xr - 2)]
+                        # Accept filled native controls (#efefef) or mostly clean bordered inputs/selects.
+                        is_filled_ctrl = abs(float(np.median(inner)) - float(bg[(y_top + y_bot) // 2])) >= 14
+                        ink_ratio = float((np.abs(inner.astype(np.int16) - bg[(y_top + y_bot) // 2]) >= 40).mean())
+                        if is_filled_ctrl or ink_ratio < 0.35:
+                            candidates.append([int(xl), int(y_top), int(xr), int(y_bot)])
+                            matched = True
+                            break
+                if matched:
+                    break
+
+    # Deduplicate overlapping boxes (prefer tighter boxes), sort top-to-bottom then left-to-right.
+    candidates.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    deduped = []
+    for box in candidates:
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        if any(
+            _box_iou(box, prev) > 0.45
+            or (prev[0] <= cx <= prev[2] and prev[1] <= cy <= prev[3])
+            for prev in deduped
+        ):
+            continue
+        deduped.append(box)
+    deduped.sort(key=lambda b: (b[1] // 14, b[0]))
+    return {f"K{i}": box for i, box in enumerate(deduped[:max_controls], 1)}
+
+
 def annotate(path, output, layout, *, listing=False):
     from PIL import Image, ImageDraw
 

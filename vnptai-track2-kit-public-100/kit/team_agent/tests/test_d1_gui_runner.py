@@ -269,7 +269,7 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 nonlocal llm_calls
                 llm_calls += 1
                 prompt = content[0]["text"]
-                if "Đọc toàn bộ quy chế" in prompt:
+                if "Đọc KỸ toàn bộ" in prompt:
                     return json.dumps({
                         "limit": 10_000_000,
                         "limit_inclusive": True,
@@ -388,7 +388,7 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 return "exit_code: 0\nstdout:\n" + json.dumps({
                     "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
                 }), None
-            if "PC-1_after" in code:
+            if "PC-1_after" in code or "PC-1_retry" in code:
                 writes.append("PC-1")
             return "exit_code: 0\nstdout:\n" + json.dumps({
                 "path": "/tmp/b.png", "annotated": "/tmp/b.png", "sha256": "h1",
@@ -398,7 +398,7 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
 
         async def read_pending(content):
             text = content[0]["text"]
-            if "Đọc toàn bộ quy chế" in text:
+            if "Đọc KỸ toàn bộ" in text:
                 return json.dumps({
                     "limit": 10_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"},
                     "valid_codes": ["VUOT_HAN_MUC"],
@@ -412,6 +412,8 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                     "has_director_stamp": True, "ui_mode": "buttons", "action_on_bottom": False,
                     "approve_point": [300, 240],
                 })
+            if "VẪN đang 'Chờ duyệt'" in text:
+                return json.dumps({"action_point": [300, 240], "reason_already_filled": True})
             return json.dumps({"needs_confirm": False, "code": "PC-1", "status": "Chờ duyệt", "reason": None})
 
         with self.assertRaisesRegex(RuntimeError, "Unconfirmed write for PC-1"):
@@ -421,7 +423,145 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
                 fake_tool,
                 read_pending,
             )
-        self.assertEqual(writes, ["PC-1"])
+        # Exactly 1 initial attempt + 1 bounded retry when status explicitly stayed pending.
+        self.assertEqual(writes, ["PC-1", "PC-1"])
+
+    def test_detect_form_controls_colored_input_and_native_gray_button(self):
+        from team_agent import d1_visual as visual
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "controls.png"
+            im = Image.new("RGB", (1280, 720), "#f8fafc")
+            draw = ImageDraw.Draw(im)
+            # Dark left sidebar
+            draw.rectangle((0, 0, 220, 720), fill="#1e293b")
+            # Green Approve button
+            draw.rectangle((260, 220, 390, 256), fill="#15803d")
+            draw.text((295, 232), "Duyet", fill="#ffffff")
+            # Bordered white <input> box
+            draw.rectangle((430, 220, 720, 256), fill="#ffffff", outline="#94a3b8", width=1)
+            draw.text((442, 232), "Ma ly do", fill="#64748b")
+            # Red Reject button
+            draw.rectangle((750, 220, 880, 256), fill="#b91c1c")
+            draw.text((785, 232), "Tu choi", fill="#ffffff")
+            # Native light-gray HTML <button>
+            draw.rectangle((260, 300, 380, 334), fill="#efefef", outline="#767676", width=1)
+            draw.text((290, 311), "Quay lai", fill="#111827")
+            im.save(path)
+
+            controls = visual.detect_form_controls(path)
+            centers = [((b[0] + b[2]) // 2, (b[1] + b[3]) // 2) for b in controls.values()]
+            self.assertTrue(any(260 <= cx <= 390 and 220 <= cy <= 256 for cx, cy in centers), controls)
+            self.assertTrue(any(430 <= cx <= 720 and 220 <= cy <= 256 for cx, cy in centers), controls)
+            self.assertTrue(any(750 <= cx <= 880 and 220 <= cy <= 256 for cx, cy in centers), controls)
+            self.assertTrue(any(260 <= cx <= 380 and 300 <= cy <= 334 for cx, cy in centers), controls)
+
+    async def test_vision_workflow_reuses_same_view_and_safe_single_retry_on_pending(self):
+        events = []
+
+        async def fake_tool(name, args):
+            if name == "view_image":
+                return "ok", "data:image/png;base64,fake"
+            code = args["code"]
+            if "label='list_0'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0.png", "annotated": "/tmp/l0.png", "sha256": "h0",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"L1": [300, 50, 250, 40, 350, 60], "L2": [300, 170, 250, 160, 350, 180]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "open_policy_pdf_pages" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "opened_visually": True, "page_paths": ["/tmp/p1.png"], "warnings": [],
+                }), None
+            if "label='list_p0_r'" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/l0r.png", "annotated": "/tmp/l0r.png", "sha256": "h0_minor",
+                    "viewport_changed": False, "same_view": True,
+                    "links": {"L1": [300, 50, 250, 40, 350, 60], "L2": [300, 170, 250, 160, 350, 180]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "_det" in code:
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/d.png", "annotated": "/tmp/d.png", "sha256": "hd",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"K1": [325, 240, 260, 220, 390, 260]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "_after'" in code:
+                events.append("first_click")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/a1.png", "annotated": "/tmp/a1.png", "sha256": "ha1",
+                    "viewport_changed": False, "same_view": None,
+                    "links": {"K1": [325, 240, 260, 220, 390, 260]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "_retry'" in code:
+                events.append("retry_click")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/a2.png", "annotated": "/tmp/a2.png", "sha256": "ha2",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {"K1": [580, 360, 500, 340, 660, 380]},
+                    "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "_p2_conf'" in code:
+                events.append("confirm_click")
+                return "exit_code: 0\nstdout:\n" + json.dumps({
+                    "path": "/tmp/ac.png", "annotated": "/tmp/ac.png", "sha256": "hac",
+                    "viewport_changed": True, "same_view": None,
+                    "links": {}, "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+                }), None
+            if "finalize_gui_report" in code:
+                events.append("finalized")
+                return "exit_code: 0\nstdout:\n" + json.dumps({"ok": True, "report": {}}), None
+            return "exit_code: 0\nstdout:\n" + json.dumps({
+                "path": "/tmp/x.png", "annotated": "/tmp/x.png", "sha256": "h0",
+                "viewport_changed": False, "same_view": True,
+                "links": {}, "scrolled": False, "bottom_annotated": None, "bottom_links": {}, "doc_zoom": None,
+            }), None
+
+        list_reads = 0
+
+        async def read_fn(content):
+            nonlocal list_reads
+            text = content[0]["text"]
+            if "Đây là trang danh sách" in text:
+                list_reads += 1
+                vouchers = [{"code": "PC-99", "link": "L2"}] if list_reads == 1 else []
+                return json.dumps({"policy_link": "L1", "vouchers": vouchers, "next_page": None})
+            if "Đọc KỸ toàn bộ" in text:
+                return json.dumps({
+                    "limit": 10_000_000, "reasons": {"over_limit": "VUOT_HAN_MUC"},
+                    "valid_codes": ["VUOT_HAN_MUC"],
+                })
+            if "Đọc chi tiết phiếu chi" in text:
+                return json.dumps({
+                    "code": "PC-99", "department": "Phòng Kỹ thuật", "status": "Chờ duyệt",
+                    "amount": 5_000_000, "has_head_signature": True, "has_director_signature": True,
+                    "has_director_stamp": True, "ui_mode": "buttons", "action_on_bottom": False,
+                    "approve_point": "K1",
+                })
+            if "VẪN đang 'Chờ duyệt'" in text:
+                return json.dumps({"action_point": "K1", "reason_already_filled": True})
+            if "Kiểm tra màn hình sau khi bấm" in text:
+                if "retry_click" in events:
+                    return json.dumps({"needs_confirm": True, "confirm_point": "K1",
+                                       "confirm_action": "approve", "code": "PC-99", "status": "Chờ duyệt"})
+                return json.dumps({"needs_confirm": False, "code": "PC-99", "status": "Chờ duyệt"})
+            if "Đọc lại kết quả đã lưu" in text:
+                return json.dumps({"code": "PC-99", "status": "Đã duyệt", "reason": None})
+            raise AssertionError(text[:120])
+
+        ok = await d1_gui_runner.run_vision_workflow(
+            "Hãy xử lý **tất cả phiếu chi của Phòng Kỹ thuật** đang chờ duyệt.",
+            "/tmp",
+            fake_tool,
+            read_fn,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(events, ["first_click", "retry_click", "confirm_click", "finalized"])
+        # 1 initial list read (reused after PDF via same_view=True) + 1 post-page audit read.
+        self.assertEqual(list_reads, 2)
 
 
 if __name__ == "__main__":

@@ -1301,7 +1301,7 @@ def _normalize_runner_actions(actions):
     return normalized
 
 
-def _annotate_screen(raw_path, out_path, *, with_grid=True, with_links=True, max_links=60):
+def _annotate_screen(raw_path, out_path, *, with_grid=True, with_links=True, with_controls=False, max_links=60):
     links_map = {}
     boxes_for_draw = {}
     if with_links:
@@ -1312,6 +1312,11 @@ def _annotate_screen(raw_path, out_path, *, with_grid=True, with_links=True, max
             x0, y0, x1, y1 = item["bbox"]
             box = [max(0, int(x0) - 2), max(0, int(y0) - 2), min(w, int(x1) + 3), min(h, int(y1) + 3)]
             key = f"L{i}"
+            boxes_for_draw[key] = box
+            links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[0], box[1], box[2], box[3]]
+    if with_controls:
+        controls = visual.detect_form_controls(raw_path)
+        for key, box in controls.items():
             boxes_for_draw[key] = box
             links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2, box[0], box[1], box[2], box[3]]
     src_for_links = str(raw_path)
@@ -1330,15 +1335,17 @@ def prepare_gui_screen(
     *,
     label="screen",
     with_links=True,
+    with_controls=False,
     with_grid=True,
     check_scroll=False,
     zoom_doc=False,
+    compare_to=None,
     wait_after=0.3,
     work_dir="/tmp/d1_gui_v",
     base_url=None,
     token_file=None,
 ):
-    """Capture a desktop screenshot (optionally after GUI actions), overlay grid/links, and crop doc zoom."""
+    """Capture a desktop screenshot (optionally after GUI actions), overlay grid/links/controls, and crop doc zoom."""
     root = Path(work_dir)
     root.mkdir(parents=True, exist_ok=True)
     safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(label))
@@ -1350,19 +1357,31 @@ def prepare_gui_screen(
     else:
         gc.screenshot(raw_path, with_grid=False)
         viewport_changed = True
+    same_view = None
+    if compare_to and Path(compare_to).is_file():
+        same_view = not bool(tools.compare_images(compare_to, raw_path)["viewport_changed"])
     ann_path, links_map = _annotate_screen(
-        raw_path, root / f"{safe_label}_ann.png", with_grid=with_grid, with_links=with_links
+        raw_path,
+        root / f"{safe_label}_ann.png",
+        with_grid=with_grid,
+        with_links=with_links,
+        with_controls=with_controls,
     )
     scrolled = False
     bottom_annotated = None
+    bottom_links = {}
     doc_source = raw_path
     if check_scroll:
         bottom_raw = root / f"{safe_label}_bottom.png"
         s_res = gc.act({"type": "key", "keys": ["End"]}, wait_after=0.25, with_grid=False, save_path=bottom_raw)
         if s_res.get("viewport_changed"):
             scrolled = True
-            bottom_annotated, _ = _annotate_screen(
-                bottom_raw, root / f"{safe_label}_bottom_ann.png", with_grid=with_grid, with_links=False
+            bottom_annotated, bottom_links = _annotate_screen(
+                bottom_raw,
+                root / f"{safe_label}_bottom_ann.png",
+                with_grid=with_grid,
+                with_links=with_links,
+                with_controls=with_controls,
             )
             doc_source = bottom_raw
         else:
@@ -1381,9 +1400,11 @@ def prepare_gui_screen(
         "annotated": ann_path,
         "sha256": tools._file_sha256(raw_path),
         "viewport_changed": viewport_changed,
+        "same_view": same_view,
         "links": links_map,
         "scrolled": scrolled,
         "bottom_annotated": bottom_annotated,
+        "bottom_links": bottom_links,
         "doc_zoom": doc_zoom,
     }
 
