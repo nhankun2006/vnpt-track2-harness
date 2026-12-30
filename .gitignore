@@ -22,3 +22,6 @@ vnptai-track2-kit-public-100/kit/tasks/public/
 
 # Offline Python dependencies for task containers
 .task-runtime/
+
+# Local pseudo-ground truth for offline harness evaluation (do not commit)
+pseudo_ground_truth/
