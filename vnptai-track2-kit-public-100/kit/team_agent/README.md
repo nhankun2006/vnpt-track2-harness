@@ -23,6 +23,16 @@ Các dạng chưa có solver dùng model cùng hướng giải riêng. Khi tri�
 
 Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_routes` từ kit. Khi có bộ public, test đối chiếu cả 100 đề và các bản biến đổi với tên dạng trong thư mục. Tên thư mục chỉ dùng trong test. Bài kiểm tra này đo nhận diện, chưa đo độ chính xác của lời giải.
 
+## D3 xử lý tài liệu theo lô
+
+Trong `run()`, khi đã nạp đủ thư viện offline, agent dùng `d3_batches.py` cho khôi phục sao lưu, phân tích nhật ký, rà soát dữ liệu cá nhân và sửa cấu hình. Nhánh dọn thư mục tiếp tục dùng vòng lặp thông thường.
+
+1. `prepare` lưu hash nguồn, đọc văn bản và ghép ảnh đánh số vào thư mục tạm của Code Mode. Mỗi chỉ số gắn với đường dẫn tương đối của một tệp.
+2. Agent đọc skill và trích dữ kiện từng lô ở `temperature=0`. Khi cấu trúc không hợp lệ, agent yêu cầu đọc lại đúng lô đó, tối đa hai lần nữa. Kết quả được chuyển dưới dạng JSON.
+3. `finish` áp dụng quyền theo ngày, kiểm tra chuỗi sao lưu, tổng hợp log theo UTC+7, phân loại tệp hoặc áp dụng phiếu theo phạm vi được duyệt. Agent kiểm tra cấu trúc kết quả và hash nguồn trước khi sao chép từ thư mục tạm sang output. Thư mục đích rỗng do kit tạo sẵn được giữ lại.
+
+Khi đọc lại cùng dữ kiện, Python có thể tái tạo đầu ra mà không gọi model. Khi đọc ảnh mới, model vẫn có thể nhận sai dấu hoặc nội dung. Kiểm tra cấu trúc không thay thế điểm BTC. Xem [thông báo của BTC](../../../docs/BTC_GROUND_TRUTH.md) về dữ liệu và giới hạn thời gian.
+
 ## D1 cập nhật giá hàng loạt
 
 Một nhánh `d1.cap-nhat-gia-hang-loat` dùng chung cho bảng đã duyệt, thông báo PDF và thông báo PNG. Bảng và PDF chạy trong một lần `execute`. PNG cần thêm một lượt model chép bảng. Cần gói offline có `pypdf`, `requests` và `bs4`.

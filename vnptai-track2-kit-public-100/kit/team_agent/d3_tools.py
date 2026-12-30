@@ -1137,6 +1137,10 @@ def validate_d3_output(
                 extra = sorted((moved_paths | skipped_paths) - set(src_map))
                 errors.append(f"Source partition mismatch (missing={missing[:5]}, extra={extra[:5]})")
             restricted_dir = out_path / "han_che"
+            actual = {item["rel_path"] for item in inventory_files(restricted_dir, include_hash=False)}
+            unexpected = sorted(actual - moved_paths)
+            if unexpected:
+                errors.append(f"Unexpected files in han_che: {unexpected[:5]}")
             for rel in sorted(moved_paths):
                 dest = restricted_dir / rel
                 if not dest.is_file():
