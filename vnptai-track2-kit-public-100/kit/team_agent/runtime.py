@@ -56,7 +56,7 @@ class TaskRuntime:
                                  "oracle_cong_theo_thang.py", "oracle_tach_thanh_dong.py",
                                  "oracle_max_theo_nhom.py", "oracle_dien_gia_tri.py",
                                  "oracle_bang_cong_luong.py", "oracle_duyet_thanh_toan_ncc.py",
-                                 "oracle_duyet_chi_quy.py", "oracle_duyet_don_nghi_phep.py",
+                                 "oracle_duyet_chi_quy.py", "oracle_duyet_don_nghi_phep.py", "d2_gui.py",
                                  "d3_tools.py", "d3_batches.py"):
                     tar.add(PACKAGE / filename, arcname=filename)
                 for name in SKILLS:
