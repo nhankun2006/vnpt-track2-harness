@@ -1,0 +1,1518 @@
+"""Parameterized Hybrid Python resolvers for D1 Web ERP tasks (#51, #52, #53).
+
+All top-level imports are Python standard library modules plus ``d1_tools``.
+Optional bundled dependencies (`bs4`, `pypdf`, `PIL`, `requests`) are imported
+lazily inside the functions that need them.
+
+Design rule: NO hardcoded business rules, loss rates, rounding steps, reason codes,
+or seed/task-ID branches. The LLM reads ``instruction.md`` and the task's policy PDF
+(plus any PNG images via ``view_image``), decides all rules and parameters, and passes
+them into ``resolve_*`` via ``policy_params`` for deterministic dry-run, commit and
+post-write verification.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from copy import deepcopy
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+if __package__:
+    from . import d1_tools
+else:
+    import d1_tools
+
+
+DEFAULT_SNAPSHOT_PATH = "/tmp/d1_snapshot.json"
+DEFAULT_PLAN_PATH = "/tmp/d1_plan.json"
+DEFAULT_WORK_DIR = "/tmp/d1_work"
+_VALID_SKINS = ("/", "/erp", "/admin", "/quan-ly")
+_ORDER_CODE_RE = re.compile(r"\bDMH-\d+\b")
+_CLAUSE_START_RE = re.compile(r"^\s*(?:\d+\.|[A-Z][A-Z0-9_]{2,}:|Điều\s+\d+)")
+
+
+def _parse_date(value: str | date) -> date:
+    """Parse ISO ``YYYY-MM-DD`` or Vietnamese ``DD/MM/YYYY`` date string."""
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    raw = str(value or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", raw):
+        return date.fromisoformat(raw[:10])
+    m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", raw)
+    if m:
+        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    raise ValueError(f"Unsupported date format: {value!r} (expected DD/MM/YYYY or YYYY-MM-DD)")
+
+
+def _normalize_skin(base_url: str) -> tuple[str, str]:
+    parts = urlsplit(str(base_url).strip())
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"Invalid ERP base_url: {base_url!r}")
+    origin = f"{parts.scheme}://{parts.netloc}"
+    path = parts.path.rstrip("/")
+    if not path or path == "/":
+        return origin, "/"
+    for candidate in ("/quan-ly", "/admin", "/erp"):
+        if path == candidate or path.startswith(candidate + "/"):
+            return origin, candidate
+    return origin, path
+
+
+def _load_obj(obj_or_path: dict | str | Path) -> dict:
+    if isinstance(obj_or_path, dict):
+        return obj_or_path
+    p = Path(obj_or_path)
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _compact_policy_text(raw_text: str, *, max_chars: int = 2100) -> str:
+    """Keep policy PDF text verbatim when <= max_chars; otherwise trim boilerplate cleanly.
+
+    Preserves every numbered clause, uppercase reason code, table row, percentage,
+    formula, and numeric limit verbatim so Step 1 stdout stays well under the
+    3000-character Code Mode preview truncation limit.
+    """
+    lines = [" ".join(line.split()) for line in str(raw_text or "").splitlines()]
+    lines = [line for line in lines if line]
+    verbatim = "\n".join(lines)
+    if len(verbatim) <= max_chars:
+        return verbatim
+
+    # Reflow wrapped prose lines inside clauses while keeping headings, codes, and table rows.
+    merged: list[str] = []
+    for line in lines:
+        keep_new = (
+            not merged
+            or bool(_CLAUSE_START_RE.match(line))
+            or "%" in line
+            or line.startswith(("-", "•", "*"))
+        )
+        if keep_new:
+            merged.append(line)
+        else:
+            merged[-1] = f"{merged[-1]} {line}"
+    reflowed = "\n".join(merged)
+    if len(reflowed) <= max_chars:
+        return reflowed
+
+    # Drop decorative header/footer subtitle lines (non-clause intro before item 1.).
+    first_clause = next((i for i, ln in enumerate(merged) if re.match(r"^1\.", ln)), 0)
+    if first_clause > 1:
+        trimmed = [merged[0], *merged[first_clause:]]
+        candidate = "\n".join(trimmed)
+        if len(candidate) <= max_chars:
+            return candidate
+        merged = trimmed
+
+    # Still too long: drop optional non-numeric prose tails only if needed, keeping a
+    # clear pointer to policy_p*.txt rather than silently losing any clause.
+    budget = max_chars - 90
+    if budget < 200:
+        return reflowed[:max_chars]
+    out_lines: list[str] = []
+    used = 0
+    for ln in merged:
+        if used + len(ln) + 1 <= budget:
+            out_lines.append(ln)
+            used += len(ln) + 1
+        else:
+            break
+    out_lines.append("[... Xem tiep bang d1_tools.read_pdf_chunk(policy_path, start=...) ...]")
+    return "\n".join(out_lines)
+
+
+def _strip_supplier_prefix(text: str) -> str:
+    raw = " ".join(str(text or "").split())
+    if " - " in raw and re.match(r"^NCC[-_]?\w+\s+-\s+", raw):
+        return raw.split(" - ", 1)[1].strip()
+    return raw
+
+
+def _fetch_catalog(client: d1_tools.ErpClient, skin: str) -> tuple[dict[str, dict], int]:
+    """Fetch 100% paginated product catalog across /, /erp, /quan-ly."""
+    catalog: dict[str, dict] = {}
+    if skin == "/":
+        items = client.get_json_paginated("/api/v1/products")
+        for row in items:
+            sku = str(row.get("sku") or "").strip()
+            if not sku:
+                continue
+            catalog[sku] = {
+                "sku": sku,
+                "name": str(row.get("name") or "").strip(),
+                "unit": str(row.get("unit") or "").strip(),
+                "category": str(row.get("category") or "").strip(),
+                "supplier": str(row.get("supplierName") or "").strip(),
+                "supplier_sku": str(row.get("supplierSku") or "").strip(),
+                "status": str(row.get("status") or "").strip(),
+                "cost": d1_tools.parse_vnd_int(row["cost"]),
+                "price": d1_tools.parse_vnd_int(row["price"]),
+            }
+        return catalog, 1 if len(items) <= 25 else (len(items) + 24) // 25
+
+    from bs4 import BeautifulSoup
+
+    if skin == "/erp":
+        pages = client.get_html_paginated("/erp?m=hang-hoa")
+        expected_total = None
+        if pages:
+            soup0 = BeautifulSoup(pages[0]["text"], "html.parser")
+            dem = soup0.select_one(".dem")
+            if dem:
+                m = re.search(r"\d+", dem.get_text(" ", strip=True))
+                if m:
+                    expected_total = int(m.group(0))
+        for page in pages:
+            if not page["tables"]:
+                continue
+            for raw_row in page["tables"][0]["raw_rows"]:
+                if len(raw_row) < 9:
+                    continue
+                sku = raw_row[0]["text"].strip()
+                if not sku:
+                    continue
+                name = raw_row[1]["text"].strip()
+                unit = raw_row[2]["text"].strip()
+                category = raw_row[3]["text"].strip()
+                supplier = _strip_supplier_prefix(raw_row[4]["text"])
+                supplier_sku = raw_row[5]["text"].strip()
+                status = (raw_row[6]["titles"][0] if raw_row[6]["titles"] else raw_row[6]["text"]).strip()
+                cost_raw = raw_row[7]["inputs"][0]["value"] if raw_row[7]["inputs"] else raw_row[7]["text"]
+                price_raw = raw_row[8]["inputs"][0]["value"] if raw_row[8]["inputs"] else raw_row[8]["text"]
+                catalog[sku] = {
+                    "sku": sku,
+                    "name": name,
+                    "unit": unit,
+                    "category": category,
+                    "supplier": supplier,
+                    "supplier_sku": supplier_sku,
+                    "status": status,
+                    "cost": d1_tools.parse_vnd_int(cost_raw),
+                    "price": d1_tools.parse_vnd_int(price_raw),
+                }
+        if expected_total is not None and len(catalog) != expected_total:
+            raise RuntimeError(
+                f"Incomplete /erp catalog pagination: got {len(catalog)} products across {len(pages)} pages, expected {expected_total}"
+            )
+        return catalog, len(pages)
+
+    if skin == "/quan-ly":
+        pages = client.get_html_paginated("/quan-ly/hang-hoa")
+        for page in pages:
+            if not page["tables"]:
+                continue
+            for raw_row in page["tables"][0]["raw_rows"]:
+                if len(raw_row) < 9:
+                    continue
+                sku = raw_row[0]["text"].strip()
+                if not sku:
+                    continue
+                catalog[sku] = {
+                    "sku": sku,
+                    "name": raw_row[1]["text"].strip(),
+                    "unit": raw_row[2]["text"].strip(),
+                    "category": raw_row[3]["text"].strip(),
+                    "supplier": _strip_supplier_prefix(raw_row[4]["text"]),
+                    "supplier_sku": raw_row[5]["text"].strip(),
+                    "cost": d1_tools.parse_vnd_int(raw_row[6]["text"]),
+                    "price": d1_tools.parse_vnd_int(raw_row[7]["text"]),
+                    "status": raw_row[8]["text"].strip(),
+                }
+        return catalog, len(pages)
+
+    raise ValueError(f"Unsupported skin for catalog fetch: {skin!r}")
+
+
+def _fetch_inventory(client: d1_tools.ErpClient, skin: str, warehouse: str) -> tuple[dict[str, dict], int]:
+    """Fetch 100% paginated inventory for ``warehouse`` across all 4 skins."""
+    stock: dict[str, dict] = {}
+    if skin == "/":
+        items = client.get_json_paginated(f"/api/v1/inventory?warehouse={warehouse}")
+        for row in items:
+            if row.get("warehouseId") != warehouse:
+                continue
+            sku = str(row.get("sku") or "").strip()
+            if not sku:
+                continue
+            stock[sku] = {
+                "sku": sku,
+                "quantity": int(d1_tools.parse_vnd_int(row["quantity"])),
+                "category": str(row.get("category") or "").strip(),
+                "unit_cost": int(d1_tools.parse_vnd_int(row.get("unitCost") or 0)),
+            }
+        return stock, max(1, (len(items) + 24) // 25)
+
+    from bs4 import BeautifulSoup
+
+    paths = {
+        "/admin": "/admin/kho",
+        "/erp": f"/erp?m=ton-kho&kho={warehouse}",
+        "/quan-ly": f"/quan-ly/ton-kho?ma_kho={warehouse}",
+    }
+    if skin not in paths:
+        raise ValueError(f"Unsupported skin for inventory fetch: {skin!r}")
+
+    pages = client.get_html_paginated(paths[skin])
+    for page in pages:
+        soup = BeautifulSoup(page["text"], "html.parser")
+        for table in soup.find_all("table"):
+            if skin == "/admin":
+                h2 = table.find_previous("h2")
+                if not h2 or not h2.get_text(" ", strip=True).split() or h2.get_text(" ", strip=True).split()[0] != warehouse:
+                    continue
+            for tr in table.find_all("tr"):
+                cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+                if not cells:
+                    continue
+                if skin == "/admin":
+                    if len(cells) < 5:
+                        continue
+                    sku, qty_raw, cat, cost_raw = cells[0], cells[4], cells[3], cells[5] if len(cells) > 5 else 0
+                elif skin == "/erp":
+                    if len(cells) < 7 or cells[0].split()[0] != warehouse:
+                        continue
+                    sku, qty_raw, cat, cost_raw = cells[2], cells[6], cells[5], cells[7] if len(cells) > 7 else 0
+                else:  # /quan-ly
+                    if len(cells) < 6 or cells[0].split()[0] != warehouse:
+                        continue
+                    sku, qty_raw, cat, cost_raw = cells[1], cells[5], cells[4], cells[6] if len(cells) > 6 else 0
+                sku = sku.strip()
+                if not sku:
+                    continue
+                stock[sku] = {
+                    "sku": sku,
+                    "quantity": int(d1_tools.parse_vnd_int(qty_raw)),
+                    "category": cat.strip(),
+                    "unit_cost": int(d1_tools.parse_vnd_int(cost_raw)) if str(cost_raw).strip() else 0,
+                }
+    return stock, len(pages)
+
+
+def _fetch_stock_ledger(
+    client: d1_tools.ErpClient,
+    skin: str,
+    warehouse: str,
+    cutoff: date,
+    count_ref: str = "",
+) -> tuple[dict[str, int], dict[str, int], list[dict], int]:
+    """Fetch 100% paginated stock documents strictly AFTER ``cutoff`` date.
+
+    Returns ``(movements_after_cutoff, prior_adjustments, docs_meta, page_count)``.
+    Documents dated on or before ``cutoff`` are strictly excluded.
+    """
+    start = (cutoff + timedelta(days=1)).isoformat()
+    movements: Counter[str] = Counter()
+    prior: Counter[str] = Counter()
+    docs_meta: list[dict] = []
+
+    if skin == "/":
+        raw_docs = client.get_json_paginated(f"/api/v1/stock-documents?warehouse={warehouse}&from={start}")
+        page_count = max(1, (len(raw_docs) + 24) // 25)
+        doc_entries = []
+        for row in raw_docs:
+            stamp = str(row.get("date") or "")[:10]
+            doc_entries.append(
+                (
+                    str(row.get("id") or ""),
+                    str(row.get("type") or ""),
+                    str(row.get("warehouseId") or ""),
+                    str(row.get("countRef") or ""),
+                    stamp,
+                    f"/api/v1/stock-documents/{row.get('id')}",
+                )
+            )
+    else:
+        paths = {
+            "/admin": f"/admin/kho/phieu?kho={warehouse}&tu={start}",
+            "/erp": f"/erp?m=kho&kho={warehouse}&tu={start}",
+            "/quan-ly": f"/quan-ly/chung-tu-kho?ma_kho={warehouse}&tu_ngay={start}",
+        }
+        pages = client.get_html_paginated(paths[skin])
+        page_count = len(pages)
+        doc_entries = []
+        for page in pages:
+            if not page["tables"]:
+                continue
+            for raw_row in page["tables"][0]["raw_rows"]:
+                if len(raw_row) < 7:
+                    continue
+                doc_id = raw_row[0]["text"].strip()
+                kind = raw_row[1]["text"].strip()
+                doc_wh = raw_row[2]["text"].strip().split()[0] if raw_row[2]["text"].strip() else ""
+                doc_ref = raw_row[5]["text"].strip()
+                if doc_ref in ("—", "-", "–"):
+                    doc_ref = ""
+                raw_date = raw_row[6]["text"].strip().replace(".", "/")
+                try:
+                    stamp = _parse_date(raw_date).isoformat()
+                except ValueError:
+                    continue
+                href = ""
+                for cell in raw_row:
+                    if cell["links"]:
+                        href = cell["links"][0]
+                        break
+                doc_entries.append((doc_id, kind, doc_wh, doc_ref, stamp, href))
+
+    seen_docs: set[str] = set()
+    for doc_id, kind, doc_wh, doc_ref, stamp, href in doc_entries:
+        if doc_wh != warehouse:
+            continue
+        try:
+            doc_date = _parse_date(stamp)
+        except ValueError:
+            continue
+        if doc_date <= cutoff:
+            continue
+        dedupe_key = doc_id or href
+        if dedupe_key in seen_docs:
+            continue
+        seen_docs.add(dedupe_key)
+
+        is_prior = bool(count_ref and doc_ref == count_ref)
+        if not is_prior and kind not in ("Nhập kho", "Xuất kho"):
+            continue
+        if not href:
+            raise RuntimeError(f"Missing detail link for stock document {doc_id!r} ({kind}, {stamp})")
+
+        detail = client.get(href)
+        if skin == "/":
+            lines = [(str(ln["sku"]).strip(), int(d1_tools.parse_vnd_int(ln["quantity"]))) for ln in detail["json"]["lines"]]
+        else:
+            if not detail["tables"]:
+                raise RuntimeError(f"Missing line table for stock document {doc_id!r} at {href}")
+            lines = [
+                (r[0]["text"].strip(), int(d1_tools.parse_vnd_int(r[3]["text"])))
+                for r in detail["tables"][0]["raw_rows"]
+                if len(r) >= 4 and r[0]["text"].strip()
+            ]
+        if not lines:
+            raise RuntimeError(f"Empty stock lines for document {doc_id!r}")
+
+        for sku, qty in lines:
+            if is_prior:
+                prior[sku] += qty
+            else:
+                movements[sku] += qty if kind == "Nhập kho" else -qty
+
+        docs_meta.append(
+            {
+                "id": doc_id,
+                "type": kind,
+                "date": doc_date.isoformat(),
+                "count_ref": doc_ref,
+                "line_count": len(lines),
+            }
+        )
+
+    return dict(movements), dict(prior), docs_meta, page_count
+
+
+def _parse_price_notice_pdf(text: str) -> dict:
+    """Extract candidate supplier notice metadata and rows from PDF text."""
+    flat = " ".join(text.split())
+    supplier_m = re.search(r"(Công ty [^\n·]+)", text)
+    eff_m = re.search(r"giao từ ngày\s+(\d{1,2}/\d{1,2}/\d{4})", flat, flags=re.I)
+    rows: list[dict] = []
+    section = text
+    if "STT" in text:
+        section = text.split("STT", 1)[1]
+        for stop_tok in ("Mọi thắc mắc", "Trân trọng", "Ghi chú"):
+            if stop_tok in section:
+                section = section.split(stop_tok, 1)[0]
+    for line in section.splitlines():
+        cleaned = " ".join(line.split())
+        if not cleaned:
+            continue
+        m = re.fullmatch(
+            r"(\d+)\s+([\w-]+)\s+.+?\s+((?:Tăng|Giảm|[+−-])\s*\d+\s*%|[\d.]+(?:\s*(?:đ|₫|vnđ|vnd))?)",
+            cleaned,
+            flags=re.I,
+        )
+        if m:
+            rows.append(
+                {
+                    "stt": int(m.group(1)),
+                    "supplier_sku": m.group(2).strip(),
+                    "raw_value": m.group(3).strip(),
+                }
+            )
+    return {
+        "supplier": supplier_m.group(1).strip() if supplier_m else "",
+        "effective_date": eff_m.group(1).strip() if eff_m else "",
+        "rows": rows,
+        "text": flat,
+    }
+
+
+def _parse_stocktake_pdf(text: str) -> list[list]:
+    """Extract candidate stocktake rows ``[[stt, sku, qty, note], ...]`` from PDF text."""
+    fixed = re.sub(r"-\s+(?=[A-Z0-9])", "-", text)
+    rows: list[list] = []
+    for m in re.finditer(r"(?m)^\s*(\d+)\s+([A-Z0-9][A-Z0-9-]*)\s+.+?\s+(\d+)(?:\s+(.*))?$", fixed):
+        stt, sku, qty, tail = m.group(1), m.group(2), m.group(3), (m.group(4) or "").strip()
+        rows.append([int(stt), sku.strip(), int(qty), tail])
+    return rows
+
+
+def _parse_delivery_pdf(text: str) -> dict:
+    """Extract candidate delivery note dict from PDF text."""
+    ref_m = re.search(r"Số:\s*(\S+)", text)
+    vendor_m = re.search(r"Bên giao:\s*(.+?)\s*·\s*Mã số thuế:\s*(\d+)", text)
+    order_m = re.search(r"đơn đặt hàng số:\s*(DMH-\d+)", text, flags=re.I)
+    order_code = order_m.group(1).upper() if order_m else ""
+    lines: list[list] = []
+    for m in re.finditer(r"(?m)^\s*(\d+)\s+([\w.-]+)\s+.+?\s+(\d+)\s*$", text):
+        if order_code:
+            lines.append([order_code, m.group(2).strip(), int(m.group(3)), 0])
+    flat = " ".join(text.split()).casefold()
+    is_final = any(tok in flat for tok in ("giao lần cuối", "không giao tiếp"))
+    return {
+        "ref": ref_m.group(1).strip() if ref_m else "",
+        "vendor": vendor_m.group(1).strip() if vendor_m else "",
+        "tax": vendor_m.group(2).strip() if vendor_m else "",
+        "final": is_final,
+        "lines": lines,
+    }
+
+
+def _read_single_order(client: d1_tools.ErpClient, skin: str, code: str) -> dict | None:
+    if not re.fullmatch(r"DMH-\d+", str(code).strip()):
+        raise ValueError(f"Invalid purchase order code: {code!r}")
+    code = str(code).strip()
+    path_map = {
+        "/": f"/api/v1/purchase-orders/{code}",
+        "/erp": f"/erp?m=don-mua&id={code}",
+        "/admin": f"/admin/don-mua/{code}",
+        "/quan-ly": f"/quan-ly/don-mua/xem?ma={code}",
+    }
+    page = client.get(path_map[skin], optional=True)
+    if page is None:
+        return None
+    if skin == "/":
+        data = page["json"]
+        if not isinstance(data, dict) or data.get("id") != code:
+            raise ValueError(f"Order mismatch for {code}")
+        return {
+            "id": code,
+            "status": str(data["status"]),
+            "warehouse": str(data["warehouseId"]),
+            "vendor": str(data["supplierName"]),
+            "tax": str(data["supplierTaxCode"]),
+            "receipts": [str(r["deliveryNote"]) for r in data.get("receipts", []) if not r.get("reversedBy")],
+            "lines": {
+                str(r["sku"]): {
+                    "ordered": int(d1_tools.parse_vnd_int(r["ordered"])),
+                    "received": int(d1_tools.parse_vnd_int(r["received"])),
+                    "unit_price": int(d1_tools.parse_vnd_int(r["unitPrice"])),
+                }
+                for r in data.get("lines", [])
+            },
+        }
+
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(page["text"], "html.parser")
+    if not soup.h1 or code not in soup.h1.get_text(" ", strip=True):
+        raise ValueError(f"Unexpected order page for {code}")
+    full_text = soup.get_text(" ", strip=True)
+    header_text = full_text.split("Ngày đặt", 1)[0]
+    if "Nhà cung cấp" in header_text:
+        header_text = "Nhà cung cấp" + header_text.rsplit("Nhà cung cấp", 1)[1]
+    meta_m = re.search(
+        r"Nhà cung cấp:?\s*(?:NCC-\d+\s*-\s*)?(.+?)(?:\s*\(NCC-\d+\))?(?:\s*·)?\s*"
+        r"Mã số thuế:?\s*(\d+)\s*Kho nhận:?\s*.*?(KHO-[\w-]+)",
+        header_text,
+    )
+    if not meta_m:
+        raise ValueError(f"Could not parse supplier/tax/warehouse metadata for {code}")
+    vendor, tax, warehouse = meta_m.group(1).strip(), meta_m.group(2).strip(), meta_m.group(3).strip()
+
+    if skin == "/erp":
+        label = soup.find(attrs={"name": f"TT[{code}]"}) or soup.select_one(".tt-ma[title]")
+        if label is None or not label.get("title"):
+            raise ValueError(f"Could not parse /erp status title for {code}")
+        status = str(label["title"]).strip()
+    else:
+        st_m = re.search(r"(?:Trạng thái|Tình trạng):\s*(Chờ giao|Nhận một phần|Đã nhận đủ|Đã đóng|Đã hủy)", full_text)
+        if not st_m:
+            raise ValueError(f"Could not parse status for {code}")
+        status = st_m.group(1).strip()
+
+    lines: dict[str, dict] = {}
+    receipts: list[str] = []
+    for table in page["tables"]:
+        headers = table["headers"]
+        if "Đơn giá" in headers:
+            for r in table["raw_rows"]:
+                if len(r) < 7:
+                    continue
+                sku = r[0]["text"].strip()
+                lines[sku] = {
+                    "ordered": int(d1_tools.parse_vnd_int(r[3]["text"])),
+                    "received": int(d1_tools.parse_vnd_int(r[4]["text"])),
+                    "unit_price": int(d1_tools.parse_vnd_int(r[6]["text"])),
+                }
+        elif any("giao" in h.casefold() or "số pg" in h.casefold() for h in headers):
+            if len(headers) >= 6 and "Kho" in headers:
+                for r in table["raw_rows"]:
+                    if len(r) >= 6 and not r[-1]["text"].strip():
+                        receipts.append(r[3]["text"].strip())
+    if not lines:
+        raise ValueError(f"No line items found on order {code}")
+    return {
+        "id": code,
+        "status": status,
+        "warehouse": warehouse,
+        "vendor": vendor,
+        "tax": tax,
+        "receipts": receipts,
+        "lines": lines,
+    }
+
+
+def fetch_purchase_orders(
+    base_url: str,
+    order_codes: list[str],
+    *,
+    cookie_file: str | Path = "/app/.session",
+    skin: str | None = None,
+    snapshot_path: str | Path | None = None,
+) -> dict[str, dict | None]:
+    """Fetch purchase order details across any D1 skin and optionally merge into snapshot."""
+    origin, detected_skin = _normalize_skin(base_url)
+    active_skin = skin or detected_skin
+    unique_codes = sorted({str(c).strip() for c in order_codes if str(c).strip()})
+    orders: dict[str, dict | None] = {}
+    with d1_tools.erp_client(origin + (active_skin if active_skin != "/" else "/"), cookie_file) as client:
+        for code in unique_codes:
+            orders[code] = _read_single_order(client, active_skin, code)
+    if snapshot_path is not None and Path(snapshot_path).is_file():
+        snap = _load_obj(snapshot_path)
+        snap.setdefault("orders", {}).update(orders)
+        d1_tools.write_json_checked(snapshot_path, snap)
+    return orders
+
+
+def discover_web_task(
+    family: str,
+    base_url: str,
+    *,
+    cookie_file: str | Path = "/app/.session",
+    files_dir: str | Path = "/app/files",
+    warehouse: str | None = None,
+    cutoff_date: str | None = None,
+    count_ref: str | None = None,
+    order_codes: list[str] | None = None,
+    snapshot_path: str | Path = DEFAULT_SNAPSHOT_PATH,
+    work_dir: str | Path = DEFAULT_WORK_DIR,
+) -> dict:
+    """Single-step discovery bundle replacing 12-18 manual web/PDF exploration steps.
+
+    - Auto-detects skin (``/``, ``/erp``, ``/admin``, ``/quan-ly``).
+    - Snapshots ``/app/files`` SHA-256 hashes.
+    - Reads the full policy PDF (saves verbatim text + per-page files, returns compact digest).
+    - Performs **100% paginated** catalog / inventory / stock-document / PO fetching.
+    - Pre-generates zoomed crops in ``work_dir`` for any PNG input documents so the LLM
+      can inspect them in ONE parallel ``view_image`` turn.
+    - Persists the full snapshot atomically to ``snapshot_path``.
+    """
+    if family not in ("d1.cap-nhat-gia-hang-loat", "d1.dieu-chinh-ton-kho", "d1.nhap-kho-theo-giao-hang"):
+        raise ValueError(f"Unsupported Web ERP family: {family!r}")
+
+    origin, skin = _normalize_skin(base_url)
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    files_root = Path(files_dir)
+    files_before = d1_tools.snapshot_hashes(files_root) if files_root.exists() else {}
+
+    policy_files = sorted(files_root.rglob("quy_*.pdf")) if files_root.exists() else []
+    policy_path = str(policy_files[0]) if policy_files else ""
+    policy_raw = ""
+    policy_pages: list[str] = []
+    if policy_files:
+        parsed_policy = d1_tools.read_pdf_text(policy_files[0], layout=False)
+        policy_raw = parsed_policy["text"]
+        policy_pages = parsed_policy["pages"]
+        (work / "policy.txt").write_text(policy_raw, encoding="utf-8")
+        for idx, page_txt in enumerate(policy_pages, start=1):
+            (work / f"policy_p{idx}.txt").write_text(page_txt, encoding="utf-8")
+    policy_digest = _compact_policy_text(policy_raw, max_chars=2000)
+
+    snapshot: dict = {
+        "family": family,
+        "origin": origin,
+        "skin": skin,
+        "base_url": origin + (skin if skin != "/" else "/"),
+        "files_dir": str(files_root),
+        "files_before_hashes": files_before,
+        "policy_path": policy_path,
+        "policy_page_count": len(policy_pages),
+        "policy_char_count": len(policy_raw),
+        "policy_digest": policy_digest,
+        "work_dir": str(work),
+    }
+
+    summary: dict = {
+        "family": family,
+        "origin": origin,
+        "skin": skin,
+        "snapshot_path": str(snapshot_path),
+        "policy_path": policy_path,
+        "policy_page_count": len(policy_pages),
+        "policy_char_count": len(policy_raw),
+        "policy_digest": policy_digest,
+        "document_mode": "none",
+        "image_paths": [],
+        "crop_paths": [],
+        "parsed_docs": None,
+        "counts": {},
+    }
+
+    with d1_tools.erp_client(origin + (skin if skin != "/" else "/"), cookie_file) as client:
+        if family == "d1.cap-nhat-gia-hang-loat":
+            catalog, page_count = _fetch_catalog(client, skin)
+            snapshot["catalog"] = catalog
+            snapshot["catalog_pages"] = page_count
+            summary["counts"] = {"products": len(catalog), "pages": page_count}
+
+            notice_dir = files_root / "thong_bao_gia"
+            pdf_notices = sorted(notice_dir.glob("*.pdf")) if notice_dir.is_dir() else []
+            png_notices = sorted(p for p in notice_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")) if notice_dir.is_dir() else []
+            if pdf_notices:
+                notice_text = d1_tools.read_pdf_text(pdf_notices[0], layout=False)["text"]
+                parsed = _parse_price_notice_pdf(notice_text)
+                snapshot["notice_pdf"] = parsed
+                summary["document_mode"] = "pdf_notice"
+                summary["parsed_docs"] = {
+                    "supplier": parsed["supplier"],
+                    "effective_date": parsed["effective_date"],
+                    "row_count": len(parsed["rows"]),
+                    "rows": parsed["rows"],
+                }
+            elif png_notices:
+                views = d1_tools.prepare_document_views(png_notices, work / "notice_crops", preset="table_bands", scale=1.5)
+                img_paths = [str(png_notices[0])]
+                for v in views:
+                    for meta in v["crops"].values():
+                        img_paths.append(meta["path"])
+                summary["document_mode"] = "png_notice"
+                summary["image_paths"] = img_paths
+                snapshot["image_paths"] = img_paths
+            else:
+                summary["document_mode"] = "inline_table"
+
+        elif family == "d1.dieu-chinh-ton-kho":
+            if not warehouse or not cutoff_date:
+                raise ValueError("d1.dieu-chinh-ton-kho requires warehouse and cutoff_date")
+            cutoff = _parse_date(cutoff_date)
+            stock, inv_pages = _fetch_inventory(client, skin, warehouse)
+            movements, prior, docs_meta, ledger_pages = _fetch_stock_ledger(
+                client, skin, warehouse, cutoff, count_ref=count_ref or ""
+            )
+            snapshot.update(
+                {
+                    "warehouse": warehouse,
+                    "cutoff_date": cutoff.isoformat(),
+                    "count_ref": count_ref or "",
+                    "inventory": stock,
+                    "movements_after_cutoff": movements,
+                    "prior_adjustments": prior,
+                    "stock_docs_after_cutoff": docs_meta,
+                    "inventory_pages": inv_pages,
+                    "ledger_pages": ledger_pages,
+                }
+            )
+            summary["counts"] = {
+                "warehouse": warehouse,
+                "inventory_skus": len(stock),
+                "inventory_pages": inv_pages,
+                "docs_after_cutoff": len(docs_meta),
+                "ledger_pages": ledger_pages,
+                "prior_adj_skus": len(prior),
+            }
+
+            bb_dir = files_root / "bien_ban_kiem_ke"
+            pdf_bbs = sorted(bb_dir.glob("*.pdf")) if bb_dir.is_dir() else []
+            png_bbs = sorted(p for p in bb_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")) if bb_dir.is_dir() else []
+            if pdf_bbs:
+                bb_text = d1_tools.read_pdf_text(pdf_bbs[0], layout=False)["text"]
+                rows = _parse_stocktake_pdf(bb_text)
+                snapshot["stocktake_pdf_rows"] = rows
+                snapshot["stocktake_pdf_text"] = bb_text
+                summary["document_mode"] = "pdf_stocktake"
+                summary["parsed_docs"] = {"row_count": len(rows), "rows": rows}
+            elif png_bbs:
+                views = d1_tools.prepare_document_views(png_bbs, work / "stocktake_crops", preset="stocktake", scale=1.5)
+                crop_paths = [meta["path"] for v in views for meta in v["crops"].values()]
+                summary["document_mode"] = "png_stocktake"
+                summary["image_paths"] = crop_paths
+                summary["crop_paths"] = crop_paths
+                snapshot["image_paths"] = crop_paths
+
+        elif family == "d1.nhap-kho-theo-giao-hang":
+            dn_dir = files_root / "phieu_giao"
+            pdf_dns = sorted(dn_dir.glob("*.pdf")) if dn_dir.is_dir() else []
+            png_dns = sorted(p for p in dn_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")) if dn_dir.is_dir() else []
+            parsed_notes: list[dict] = []
+            discovered_orders: set[str] = set(order_codes or [])
+            if pdf_dns:
+                for p in pdf_dns:
+                    dn_text = d1_tools.read_pdf_text(p, layout=False)["text"]
+                    parsed = _parse_delivery_pdf(dn_text)
+                    parsed_notes.append(parsed)
+                    for m in _ORDER_CODE_RE.findall(dn_text.upper()):
+                        discovered_orders.add(m)
+                snapshot["delivery_pdf_notes"] = parsed_notes
+                summary["document_mode"] = "pdf_delivery"
+                summary["parsed_docs"] = {"note_count": len(parsed_notes), "notes": parsed_notes}
+            elif png_dns:
+                sheets = d1_tools.build_image_zoom_sheets(png_dns, work / "delivery_zoom", prefix="dn", items_per_sheet=1, cols=1)
+                views = d1_tools.prepare_document_views(png_dns, work / "delivery_crops", preset="delivery_note", scale=1.5)
+                img_paths = [s["sheet_path"] for s in sheets]
+                crop_paths = [meta["path"] for v in views for meta in v["crops"].values()]
+                summary["document_mode"] = "png_delivery"
+                summary["image_paths"] = img_paths
+                summary["crop_paths"] = crop_paths
+                snapshot["image_paths"] = img_paths
+                snapshot["crop_paths"] = crop_paths
+
+            orders: dict[str, dict | None] = {}
+            for code in sorted(discovered_orders):
+                orders[code] = _read_single_order(client, skin, code)
+            snapshot["orders"] = orders
+            summary["counts"] = {
+                "delivery_files": len(pdf_dns) + len(png_dns),
+                "orders_prefetched": len(orders),
+            }
+
+    d1_tools.write_json_checked(snapshot_path, snapshot)
+    return summary
+
+
+def format_discovery_summary(info: dict, *, max_chars: int = 2650) -> str:
+    """Render discovery metadata + policy digest guaranteed under Code Mode stdout limit."""
+    header_lines = [
+        f"FAMILY: {info.get('family')} | SKIN: {info.get('skin')} | ORIGIN: {info.get('origin')}",
+        f"SNAPSHOT: {info.get('snapshot_path')} | COUNTS: {json.dumps(info.get('counts', {}), ensure_ascii=False)}",
+        f"DOC_MODE: {info.get('document_mode')} | POLICY_CHARS: {info.get('policy_char_count')} ({info.get('policy_page_count')}p)",
+    ]
+    if info.get("image_paths"):
+        header_lines.append(f"VIEW_IMAGES: {json.dumps(info['image_paths'], ensure_ascii=False)}")
+    if info.get("parsed_docs") is not None:
+        docs_json = json.dumps(info["parsed_docs"], ensure_ascii=False)
+        if len(docs_json) > 900:
+            docs_json = docs_json[:890] + "...]"
+        header_lines.append(f"PARSED_DOCS: {docs_json}")
+
+    prefix = "\n".join(header_lines) + "\nPOLICY:\n"
+    remaining = max(200, max_chars - len(prefix))
+    digest = str(info.get("policy_digest") or "")
+    if len(digest) > remaining:
+        digest = digest[: remaining - 45].rstrip() + "\n[... read_pdf_chunk for remainder ...]"
+    return prefix + digest
+
+
+# ---------------------------------------------------------------------------
+# Parameterized Dry-Run Resolvers
+# ---------------------------------------------------------------------------
+
+def _parse_adjustment_spec(item: dict) -> tuple[int | None, int | None, int | None]:
+    """Return ``(cost, rate_percent, explicit_price)`` from a price item dict."""
+    explicit_price = item.get("price")
+    if explicit_price is not None:
+        explicit_price = int(d1_tools.parse_vnd_int(explicit_price))
+    if item.get("rate") is not None:
+        raw_rate = item["rate"]
+        if isinstance(raw_rate, str):
+            m = re.fullmatch(r"(Tăng|Giảm|[+−-])\s*(\d+)\s*%", raw_rate.strip(), flags=re.I)
+            if m:
+                sign = 1 if m.group(1).casefold() in ("tăng", "+") else -1
+                return None, sign * int(m.group(2)), explicit_price
+            return None, int(raw_rate.strip()), explicit_price
+        return None, int(raw_rate), explicit_price
+    if item.get("cost") is not None:
+        return int(d1_tools.parse_vnd_int(item["cost"])), None, explicit_price
+    raw_val = item.get("raw_value")
+    if raw_val is not None:
+        m = re.fullmatch(r"(Tăng|Giảm|[+−-])\s*(\d+)\s*%", str(raw_val).strip(), flags=re.I)
+        if m:
+            sign = 1 if m.group(1).casefold() in ("tăng", "+") else -1
+            return None, sign * int(m.group(2)), explicit_price
+        return int(d1_tools.parse_vnd_int(raw_val)), None, explicit_price
+    raise ValueError(f"Price item missing cost/rate/raw_value: {item!r}")
+
+
+def _ceil_to_step(value: Decimal, step: int) -> int:
+    if step <= 0:
+        raise ValueError(f"rounding_step must be > 0, got {step}")
+    return int((value / Decimal(step)).to_integral_value(rounding=ROUND_CEILING) * step)
+
+
+def _match_supplier_product(catalog: dict[str, dict], supplier: str, supplier_sku: str) -> list[dict]:
+    sup_norm = d1_tools._norm_key(supplier)
+    code_norm = str(supplier_sku).strip().casefold()
+    exact = [
+        p for p in catalog.values()
+        if d1_tools._norm_key(p["supplier"]) == sup_norm
+        and p["supplier_sku"].strip().casefold() == code_norm
+    ]
+    if exact:
+        return exact
+    # Normalized fallback removing spaces/dashes in supplier SKU only (still exact supplier!).
+    code_compact = re.sub(r"[\s-]+", "", code_norm)
+    return [
+        p for p in catalog.values()
+        if d1_tools._norm_key(p["supplier"]) == sup_norm
+        and re.sub(r"[\s-]+", "", p["supplier_sku"].casefold()) == code_compact
+    ]
+
+
+def _check_active_promo(
+    promo_list: list[dict],
+    effective: date,
+    active_status: str,
+) -> bool:
+    for p in promo_list:
+        if str(p.get("status") or "").strip().casefold() != active_status.strip().casefold():
+            continue
+        vf = _parse_date(p["validFrom"])
+        vt = _parse_date(p["validTo"])
+        if vf <= effective <= vt:
+            return True
+    return False
+
+
+def resolve_price_updates(
+    snapshot_or_path: dict | str | Path,
+    price_items: list[dict],
+    policy_params: dict,
+    *,
+    plan_path: str | Path = DEFAULT_PLAN_PATH,
+    cookie_file: str | Path = "/app/.session",
+) -> dict:
+    """Dry-run resolver for ``d1.cap-nhat-gia-hang-loat`` parameterized by LLM-read policy."""
+    snap = _load_obj(snapshot_or_path)
+    catalog: dict[str, dict] = snap["catalog"]
+    skin: str = snap["skin"]
+    base_url: str = snap["base_url"]
+
+    mode = str(policy_params.get("mode") or "supplier_notice")
+    supplier = str(policy_params.get("supplier") or "").strip()
+    eff_raw = policy_params.get("effective_date")
+    effective = _parse_date(eff_raw) if eff_raw else None
+    margins_raw = policy_params.get("margins") or {}
+    margins = {d1_tools._norm_key(k): Decimal(str(v).replace(",", ".")) for k, v in margins_raw.items()}
+    rounding_step = int(policy_params.get("rounding_step", 1))
+    exception_order = list(policy_params.get("exception_order") or [])
+    discontinued_status = str(policy_params.get("discontinued_status") or "Ngừng kinh doanh")
+    active_promo_status = str(policy_params.get("active_promo_status") or "Kích hoạt")
+
+    errors: list[str] = []
+    unmatched: list[str] = []
+    targets: dict[str, dict] = {}
+    da_doi: list[str] = []
+    giu: list[dict] = []
+    promo_cache: dict[str, list[dict]] = dict(snap.get("promotions") or {})
+
+    # Pre-match items so we only fetch /api/v1/products/{sku} for matched SKUs when needed.
+    matched_pairs: list[tuple[dict, dict]] = []
+    for idx, item in enumerate(price_items, start=1):
+        if mode == "approved_table":
+            sku = str(item.get("sku") or item.get("ma_hang") or item.get("code") or "").strip()
+            if sku not in catalog:
+                unmatched.append(sku or f"row_{idx}")
+                continue
+            prod = catalog[sku]
+        else:
+            if not supplier:
+                errors.append("policy_params.supplier is required for mode='supplier_notice'")
+                break
+            sup_code = str(item.get("supplier_sku") or item.get("code") or item.get("ma_ncc") or "").strip()
+            hits = _match_supplier_product(catalog, supplier, sup_code)
+            if len(hits) != 1:
+                unmatched.append(f"{sup_code} (matches={len(hits)})")
+                continue
+            prod = hits[0]
+        if prod["sku"] in {p["sku"] for _, p in matched_pairs}:
+            errors.append(f"Duplicate target SKU matched: {prod['sku']}")
+            continue
+        matched_pairs.append((item, prod))
+
+    need_promo = ("DANG_KHUYEN_MAI" in exception_order) and skin == "/" and effective is not None
+    if need_promo:
+        missing_promos = [p["sku"] for _, p in matched_pairs if p["sku"] not in promo_cache]
+        if missing_promos:
+            with d1_tools.erp_client(base_url, cookie_file) as client:
+                for sku in missing_promos:
+                    detail = client.get(f"/api/v1/products/{sku}")["json"]
+                    if detail.get("sku") != sku:
+                        raise RuntimeError(f"Product detail mismatch for {sku}")
+                    promo_cache[sku] = list(detail.get("promotions") or [])
+
+    for item, prod in matched_pairs:
+        sku = prod["sku"]
+        try:
+            cost, rate, explicit_price = _parse_adjustment_spec(item)
+        except ValueError as exc:
+            errors.append(f"{sku}: {exc}")
+            continue
+
+        if mode == "approved_table" and explicit_price is not None:
+            new_cost = cost if cost is not None else prod["cost"]
+            new_price = explicit_price
+            if min(new_cost, new_price) <= 0:
+                errors.append(f"{sku}: non-positive price ({new_cost}, {new_price})")
+                continue
+            targets[sku] = {**prod, "cost": new_cost, "price": new_price}
+            da_doi.append(sku)
+            continue
+
+        if rate is not None:
+            cost_dec = (Decimal(prod["cost"]) * (Decimal(100) + Decimal(rate))) / Decimal(100)
+            if cost_dec != int(cost_dec):
+                errors.append(f"{sku}: non-integer adjusted cost {cost_dec}")
+                continue
+            new_cost = int(cost_dec)
+        else:
+            new_cost = int(cost)
+        if new_cost <= 0:
+            errors.append(f"{sku}: non-positive adjusted cost {new_cost}")
+            continue
+
+        cat_key = d1_tools._norm_key(prod["category"])
+        if cat_key not in margins:
+            errors.append(f"{sku}: missing margin for category {prod['category']!r}")
+            continue
+        gross = Decimal(new_cost) * (Decimal(100) + margins[cat_key]) / Decimal(100)
+        calc_price = _ceil_to_step(gross, rounding_step)
+
+        reason = None
+        for ex in exception_order:
+            if ex == "NGUNG_KINH_DOANH" and prod["status"].strip().casefold() == discontinued_status.strip().casefold():
+                reason = ex
+                break
+            if ex == "DANG_KHUYEN_MAI" and need_promo and _check_active_promo(promo_cache.get(sku, []), effective, active_promo_status):
+                reason = ex
+                break
+            if ex == "KHONG_GIAM_GIA_BAN" and calc_price <= prod["price"]:
+                reason = ex
+                break
+
+        if reason == "NGUNG_KINH_DOANH":
+            targets[sku] = dict(prod)
+            giu.append({"ma_hang": sku, "ma_ly_do": reason})
+        elif reason is not None:
+            targets[sku] = {**prod, "cost": new_cost, "price": prod["price"]}
+            giu.append({"ma_hang": sku, "ma_ly_do": reason})
+        else:
+            targets[sku] = {**prod, "cost": new_cost, "price": calc_price}
+            da_doi.append(sku)
+
+    if unmatched:
+        errors.append(f"Unmatched items: {unmatched}")
+
+    answer = {"da_doi_gia_ban": da_doi, "giu_gia_ban": giu}
+    plan = {
+        "family": "d1.cap-nhat-gia-hang-loat",
+        "skin": skin,
+        "base_url": base_url,
+        "files_before_hashes": snap.get("files_before_hashes", {}),
+        "before_catalog": catalog,
+        "targets": targets,
+        "answer": answer,
+    }
+    ok = not errors and bool(matched_pairs)
+    if ok:
+        d1_tools.write_json_checked(plan_path, plan)
+
+    preview = [
+        {
+            "sku": sku,
+            "old": [catalog[sku]["cost"], catalog[sku]["price"]],
+            "new": [t["cost"], t["price"]],
+        }
+        for sku, t in list(targets.items())[:25]
+    ]
+    return {
+        "ok": ok,
+        "plan_path": str(plan_path) if ok else None,
+        "matched_count": len(matched_pairs),
+        "unmatched": unmatched,
+        "targets_preview": preview,
+        "answer": answer,
+        "errors": errors,
+    }
+
+
+def resolve_stocktake(
+    snapshot_or_path: dict | str | Path,
+    count_rows: list,
+    policy_params: dict,
+    *,
+    plan_path: str | Path = DEFAULT_PLAN_PATH,
+) -> dict:
+    """Dry-run resolver for ``d1.dieu-chinh-ton-kho`` parameterized by LLM-read policy."""
+    snap = _load_obj(snapshot_or_path)
+    stock: dict[str, dict] = snap["inventory"]
+    movements: dict[str, int] = snap.get("movements_after_cutoff") or {}
+    prior: dict[str, int] = snap.get("prior_adjustments") or {}
+    warehouse = str(policy_params.get("warehouse") or snap.get("warehouse") or "")
+    count_ref = str(policy_params.get("count_ref") or snap.get("count_ref") or "")
+    cutoff = _parse_date(policy_params.get("cutoff_date") or snap["cutoff_date"]).isoformat()
+
+    cleaned = d1_tools.clean_count_rows(count_rows, expected_count=policy_params.get("expected_count"))
+    if not cleaned["valid"]:
+        return {
+            "ok": False,
+            "plan_path": None,
+            "dropped_headers": cleaned["dropped_headers"],
+            "warnings": cleaned["warnings"],
+            "errors": cleaned["errors"],
+        }
+
+    rates_raw = policy_params.get("loss_rates") or {}
+    rates = {d1_tools._norm_key(k): Decimal(str(v).replace(",", ".")) for k, v in rates_raw.items()}
+    within_code = str(policy_params.get("within_limit_code") or "TRONG_DINH_MUC")
+    pending_code = str(policy_params.get("pending_review_code") or "CHO_XU_LY")
+    extended = bool(policy_params.get("extended_schema", False))
+    invalid_codes = policy_params.get("invalid_row_codes") or {}
+    not_in_wh_code = str(invalid_codes.get("not_in_warehouse") or "KHONG_THUOC_KHO")
+    consign_code = str(invalid_codes.get("consignment") or "HANG_GIU_HO")
+    consign_keywords = [d1_tools._norm_key(k) for k in (policy_params.get("consignment_keywords") or ["giữ hộ", "giu ho"])]
+
+    errors: list[str] = []
+    counted_by_sku: Counter[str] = Counter()
+    rejected: list[dict] = []
+    for row in cleaned["rows"]:
+        sku = row["sku"]
+        note_norm = d1_tools._norm_key(row["note"])
+        reason = None
+        if sku not in stock:
+            reason = not_in_wh_code
+        elif any(kw and kw in note_norm for kw in consign_keywords):
+            reason = consign_code
+        if reason is not None:
+            if not extended:
+                errors.append(f"Row {row['stt']} ({sku}) flagged {reason} but extended_schema=False")
+                continue
+            rejected.append({"dong": row["stt"], "ma_ly_do": reason})
+        else:
+            counted_by_sku[sku] += row["qty"]
+
+    adjustments: list[dict] = []
+    target_deltas: dict[str, int] = {}
+    total_value = 0
+    for sku, counted in counted_by_sku.items():
+        info = stock[sku]
+        current = int(info["quantity"])
+        book = current - int(movements.get(sku, 0)) - int(prior.get(sku, 0))
+        delta = counted - book
+        if delta != 0:
+            rate = rates.get(d1_tools._norm_key(info["category"]), Decimal(0))
+            allowed = int((Decimal(book) * rate / Decimal(100)).to_integral_value(rounding=ROUND_FLOOR)) if book > 0 else 0
+            kind = within_code if (delta < 0 and (-delta) <= allowed) else pending_code
+            adjustments.append({"ma_hang": sku, "so_luong": delta, "phan_loai": kind})
+            target_deltas[sku] = delta
+            total_value += delta * int(info.get("unit_cost") or 0)
+
+    # Guard against conflicting pre-existing adjustments for the same BBKK.
+    for sku, prev_qty in prior.items():
+        if target_deltas.get(sku) != prev_qty:
+            errors.append(f"Conflicting prior adjustment for {sku}: existing={prev_qty}, computed={target_deltas.get(sku)}")
+
+    answer: dict = {"dieu_chinh": adjustments}
+    if extended:
+        answer["loai_khoi_bien_ban"] = rejected
+        answer["tong_gia_tri_chenh_lech"] = total_value
+
+    expected_inventory = {
+        sku: int(info["quantity"]) + target_deltas.get(sku, 0) - int(prior.get(sku, 0))
+        for sku, info in stock.items()
+    }
+    plan = {
+        "family": "d1.dieu-chinh-ton-kho",
+        "skin": snap["skin"],
+        "base_url": snap["base_url"],
+        "warehouse": warehouse,
+        "count_ref": count_ref,
+        "cutoff_date": cutoff,
+        "files_before_hashes": snap.get("files_before_hashes", {}),
+        "before_inventory": stock,
+        "target_deltas": target_deltas,
+        "expected_inventory": expected_inventory,
+        "answer": answer,
+    }
+    ok = not errors
+    if ok:
+        d1_tools.write_json_checked(plan_path, plan)
+
+    return {
+        "ok": ok,
+        "plan_path": str(plan_path) if ok else None,
+        "dropped_headers": cleaned["dropped_headers"],
+        "warnings": cleaned["warnings"],
+        "answer": answer,
+        "adjustment_count": len(adjustments),
+        "errors": errors,
+    }
+
+
+def resolve_delivery_notes(
+    snapshot_or_path: dict | str | Path,
+    raw_notes,
+    policy_params: dict,
+    *,
+    plan_path: str | Path = DEFAULT_PLAN_PATH,
+    cookie_file: str | Path = "/app/.session",
+) -> dict:
+    """Dry-run resolver for ``d1.nhap-kho-theo-giao-hang`` parameterized by LLM-read policy."""
+    snap = _load_obj(snapshot_or_path)
+    skin: str = snap["skin"]
+    base_url: str = snap["base_url"]
+    orders_cache: dict[str, dict | None] = deepcopy(snap.get("orders") or {})
+
+    normalized = d1_tools.normalize_delivery_notes(raw_notes, expected_count=policy_params.get("expected_count"))
+    if not normalized["valid"]:
+        return {
+            "ok": False,
+            "plan_path": None,
+            "warnings": normalized["warnings"],
+            "errors": normalized["errors"],
+        }
+
+    notes = normalized["notes"]
+    needed_orders = sorted({line["order"] for note in notes for line in note["lines"]})
+    missing_orders = [c for c in needed_orders if c not in orders_cache]
+    if missing_orders:
+        fetched = fetch_purchase_orders(base_url, missing_orders, cookie_file=cookie_file, skin=skin)
+        orders_cache.update(fetched)
+
+    invalid_code = str(policy_params.get("invalid_order_code") or "DON_MUA_KHONG_HOP_LE")
+    invalid_statuses = set(policy_params.get("invalid_order_statuses") or ["Đã hủy", "Đã đóng"])
+    check_supplier = bool(policy_params.get("check_supplier_mismatch", True))
+    mismatch_code = str(policy_params.get("supplier_mismatch_code") or "SAI_NCC")
+    allowed_disc = set(policy_params.get("discrepancy_codes") or ["HONG", "GIAO_THUA", "GIAO_THIEU"])
+    allow_close = bool(policy_params.get("allow_close_order", True))
+    include_total = bool(policy_params.get("include_total_value", False))
+
+    working_orders = deepcopy(orders_cache)
+    errors: list[str] = []
+    discrepancies: list[dict] = []
+    rejected: list[dict] = []
+    operations: list[dict] = []
+    total_value = 0
+
+    for note in notes:
+        ref = note["ref"]
+        groups: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)
+        for line in note["lines"]:
+            groups[line["order"]][line["sku"]] = (int(line["actual"]), int(line["broken"]))
+
+        reason = None
+        if any((not working_orders.get(c)) or (working_orders[c]["status"] in invalid_statuses) for c in groups):
+            reason = invalid_code
+        elif check_supplier and any(
+            (working_orders[c]["vendor"], working_orders[c]["tax"]) != (note["vendor"], note["tax"])
+            for c in groups
+        ):
+            reason = mismatch_code
+
+        if reason is not None:
+            rejected.append({"phieu_giao": ref, "ma_ly_do": reason})
+            continue
+
+        for code, items in groups.items():
+            order = working_orders[code]
+            if ref in order["receipts"]:
+                errors.append(f"Delivery note {ref} already posted on {code}")
+                continue
+            before_recv = {sku: int(ln["received"]) for sku, ln in order["lines"].items()}
+            accepted: dict[str, int] = {}
+            for sku, (actual, broken) in items.items():
+                if sku not in order["lines"]:
+                    errors.append(f"SKU {sku} not found on order {code} ({ref})")
+                    continue
+                line_info = order["lines"][sku]
+                ordered = int(line_info["ordered"])
+                received = int(line_info["received"])
+                unit_price = int(line_info["unit_price"])
+                remaining = ordered - received
+                if remaining < 0:
+                    errors.append(f"Negative remaining balance on {code}/{sku}")
+                    continue
+                good = actual - broken
+                qty = min(good, remaining)
+                if qty > 0:
+                    accepted[sku] = qty
+                    total_value += qty * unit_price
+                    line_info["received"] = received + qty
+                for kind, cnt in (("HONG", broken), ("GIAO_THUA", good - qty), ("GIAO_THIEU", remaining - qty)):
+                    if cnt > 0:
+                        if kind not in allowed_disc:
+                            errors.append(f"Discrepancy {kind} occurred on {ref}/{sku} but not in policy discrepancy_codes")
+                            continue
+                        discrepancies.append({"phieu_giao": ref, "ma_hang": sku, "loai": kind, "so_luong": cnt})
+            close = bool(
+                allow_close
+                and note["final"]
+                and any(int(ln["ordered"]) > int(ln["received"]) for ln in order["lines"].values())
+            )
+            if close:
+                order["status"] = "Đã đóng"
+            operations.append(
+                {
+                    "code": code,
+                    "ref": ref,
+                    "warehouse": order["warehouse"],
+                    "before": before_recv,
+                    "quantities": accepted,
+                    "close": close,
+                }
+            )
+
+    answer: dict = {"chenh_lech": discrepancies, "tu_choi": rejected}
+    if include_total:
+        answer["tong_gia_tri_nhap"] = total_value
+
+    plan = {
+        "family": "d1.nhap-kho-theo-giao-hang",
+        "skin": skin,
+        "base_url": base_url,
+        "files_before_hashes": snap.get("files_before_hashes", {}),
+        "operations": operations,
+        "answer": answer,
+    }
+    ok = not errors
+    if ok:
+        d1_tools.write_json_checked(plan_path, plan)
+
+    return {
+        "ok": ok,
+        "plan_path": str(plan_path) if ok else None,
+        "operations_count": len(operations),
+        "warnings": normalized["warnings"],
+        "answer": answer,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Atomic Commit, Post-Write Verification & Output Validation
+# ---------------------------------------------------------------------------
+
+def _commit_price_updates(client: d1_tools.ErpClient, plan: dict) -> dict:
+    skin = plan["skin"]
+    before = plan["before_catalog"]
+    targets = plan["targets"]
+    current, _ = _fetch_catalog(client, skin)
+
+    if set(current) != set(before):
+        raise RuntimeError("Catalog membership changed before commit")
+    for sku, prod in current.items():
+        if prod != before[sku] and prod != targets.get(sku):
+            raise RuntimeError(f"Unexpected pre-commit change on {sku}")
+
+    pending = {sku: t for sku, t in targets.items() if current[sku] != t}
+    writes = 0
+    if skin == "/erp":
+        if pending:
+            fields = {"m": "hang-hoa"}
+            for sku, item in pending.items():
+                fields[f"GN[{sku}]"] = str(item["cost"])
+                fields[f"GB[{sku}]"] = str(item["price"])
+            client.submit_form("/erp", fields, auto_confirm=True)
+            writes = 1
+    elif skin == "/quan-ly":
+        for sku, item in pending.items():
+            client.submit_form(
+                "/quan-ly/hang-hoa/doi-gia",
+                {"ma": sku, "gia_nhap": str(item["cost"]), "gia_ban": str(item["price"])},
+                auto_confirm=True,
+            )
+            writes += 1
+    else:  # "/"
+        for sku, item in pending.items():
+            client.post_json(
+                f"/api/v1/products/{sku}/price",
+                {"cost": str(item["cost"]), "price": str(item["price"])},
+            )
+            writes += 1
+
+    after, _ = _fetch_catalog(client, skin)
+    expected = {**before, **targets}
+    if set(after) != set(expected):
+        raise RuntimeError("Post-write verification failed: catalog membership changed")
+    mismatches = [sku for sku, exp in expected.items() if after[sku] != exp]
+    if mismatches:
+        raise RuntimeError(f"Post-write price/metadata mismatch on SKUs: {mismatches[:10]}")
+    return {"writes": writes, "verified_products": len(after), "pending_applied": len(pending)}
+
+
+def _commit_stocktake(client: d1_tools.ErpClient, plan: dict) -> dict:
+    skin = plan["skin"]
+    wh = plan["warehouse"]
+    ref = plan["count_ref"]
+    cutoff = _parse_date(plan["cutoff_date"])
+    target = {k: int(v) for k, v in plan["target_deltas"].items()}
+    expected_inv = {k: int(v) for k, v in plan["expected_inventory"].items()}
+
+    _, prior, _, _ = _fetch_stock_ledger(client, skin, wh, cutoff, count_ref=ref)
+    erp_fields: dict[str, str] = {"m": "ton-kho", "MOI[SO_BB]": ref}
+    writes = 0
+    for sku, qty in target.items():
+        if sku in prior:
+            if prior[sku] != qty:
+                raise RuntimeError(f"Conflicting prior adjustment for {sku}: {prior[sku]} vs {qty}")
+            continue
+        if skin == "/erp":
+            erp_fields[f"DC[{wh}/{sku}]"] = str(qty)
+        elif skin == "/admin":
+            client.submit_form("/admin/kho/kiem-ke", {"warehouse_id": wh, "sku": sku, "qty": qty, "count_ref": ref}, auto_confirm=True)
+            writes += 1
+        elif skin == "/quan-ly":
+            client.submit_form(
+                "/quan-ly/chung-tu-kho/dieu-chinh-kiem-ke",
+                {"ma_kho": wh, "ma_hang": sku, "so_luong": qty, "so_bien_ban": ref},
+                auto_confirm=True,
+            )
+            writes += 1
+        else:
+            client.post_json(
+                "/api/v1/inventory/adjustments",
+                {"warehouseId": wh, "sku": sku, "quantity": str(qty), "countRef": ref, "note": ""},
+            )
+            writes += 1
+    if len(erp_fields) > 2:
+        client.submit_form("/erp", erp_fields, auto_confirm=True)
+        writes += 1
+
+    after_stock, _ = _fetch_inventory(client, skin, wh)
+    if {k: int(v["quantity"]) for k, v in after_stock.items()} != expected_inv:
+        raise RuntimeError("Post-write inventory verification mismatch")
+    _, after_prior, _, _ = _fetch_stock_ledger(client, skin, wh, cutoff, count_ref=ref)
+    if after_prior != target:
+        raise RuntimeError(f"Post-write adjustment ledger mismatch: got {after_prior}, expected {target}")
+    return {"writes": writes, "verified_skus": len(after_stock), "verified_adjustments": len(after_prior)}
+
+
+def _submit_po_action(client: d1_tools.ErpClient, skin: str, op: dict, close: bool) -> None:
+    code, ref, wh, quantities = op["code"], op["ref"], op["warehouse"], op["quantities"]
+    reason = f"Bên bán giao lần cuối, không giao tiếp phần còn thiếu theo {ref}"
+    if skin == "/":
+        base = f"/api/v1/purchase-orders/{code}"
+        if close:
+            client.post_json(f"{base}/close", {"reason": reason})
+        else:
+            client.post_json(
+                f"{base}/receipts",
+                {
+                    "deliveryNote": ref,
+                    "warehouseId": wh,
+                    "note": "",
+                    "lines": [{"sku": k, "quantity": str(v)} for k, v in quantities.items()],
+                },
+            )
+    elif skin == "/erp":
+        data = (
+            {f"TT[{code}]": "DO", f"LYDO[{code}]": reason}
+            if close
+            else {"MOI[SO_PG]": ref, "MOI[KHO]": wh, **{f"NHAP[{k}]": v for k, v in quantities.items()}}
+        )
+        client.submit_form("/erp", {"m": "don-mua", "id": code, **data}, auto_confirm=True)
+    elif skin == "/admin":
+        data = (
+            {"reason": reason}
+            if close
+            else {"delivery_ref": ref, "warehouse_id": wh, **{f"qty_{k}": v for k, v in quantities.items()}}
+        )
+        client.submit_form(f"/admin/don-mua/{code}" + ("/dong" if close else "/nhap-kho"), data, auto_confirm=True)
+    else:  # /quan-ly
+        data = (
+            {"ly_do_dong": reason}
+            if close
+            else {"so_phieu_giao": ref, "kho_nhap": wh, **{f"nhap_{k}": v for k, v in quantities.items()}}
+        )
+        client.submit_form("/quan-ly/don-mua/" + ("dong" if close else "nhap-kho"), {"ma": code, **data}, auto_confirm=True)
+
+
+def _commit_delivery_notes(client: d1_tools.ErpClient, plan: dict) -> dict:
+    skin = plan["skin"]
+    writes = 0
+    for op in plan["operations"]:
+        code, ref = op["code"], op["ref"]
+        order = _read_single_order(client, skin, code)
+        if order is None:
+            raise RuntimeError(f"Order {code} disappeared before commit")
+        if order["warehouse"] != op["warehouse"]:
+            raise RuntimeError(f"Receiving warehouse changed on {code}")
+        expected = {sku: int(v) + int(op["quantities"].get(sku, 0)) for sku, v in op["before"].items()}
+
+        if op["quantities"] and ref not in order["receipts"]:
+            current_recv = {sku: int(ln["received"]) for sku, ln in order["lines"].items()}
+            if current_recv != {k: int(v) for k, v in op["before"].items()}:
+                raise RuntimeError(f"Order {code} changed before posting receipt {ref}")
+            _submit_po_action(client, skin, op, False)
+            writes += 1
+            order = _read_single_order(client, skin, code)
+
+        actual_recv = {sku: int(ln["received"]) for sku, ln in order["lines"].items()}
+        if actual_recv != expected or (op["quantities"] and order["receipts"].count(ref) != 1):
+            raise RuntimeError(f"Post-write receipt verification failed on {code} ({ref})")
+
+        if op["close"] and order["status"] != "Đã đóng":
+            _submit_po_action(client, skin, op, True)
+            writes += 1
+            after_close = _read_single_order(client, skin, code)
+            if after_close["status"] != "Đã đóng":
+                raise RuntimeError(f"Post-write close verification failed on {code}")
+    return {"writes": writes, "verified_operations": len(plan["operations"])}
+
+
+def commit_and_verify_web_task(
+    plan_or_path: dict | str | Path = DEFAULT_PLAN_PATH,
+    *,
+    cookie_file: str | Path = "/app/.session",
+    answer_path: str | Path = "/app/output/answer.json",
+    files_dir: str | Path = "/app/files",
+    instruction: str = "",
+) -> dict:
+    """Commit all planned mutations with auto_confirm=True, verify post-state, write & validate answer.json."""
+    plan = _load_obj(plan_or_path)
+    family = plan["family"]
+    base_url = plan["base_url"]
+    before_hashes = plan.get("files_before_hashes")
+
+    with d1_tools.erp_client(base_url, cookie_file) as client:
+        if family == "d1.cap-nhat-gia-hang-loat":
+            verify_meta = _commit_price_updates(client, plan)
+        elif family == "d1.dieu-chinh-ton-kho":
+            verify_meta = _commit_stocktake(client, plan)
+        elif family == "d1.nhap-kho-theo-giao-hang":
+            verify_meta = _commit_delivery_notes(client, plan)
+        else:
+            raise ValueError(f"Unsupported plan family: {family!r}")
+
+    d1_tools.write_json_checked(answer_path, plan["answer"])
+    check = d1_tools.validate_d1_output(
+        family,
+        answer_path,
+        instruction=instruction,
+        files_dir=files_dir if before_hashes is not None and Path(files_dir).exists() else None,
+        before_hashes=before_hashes,
+    )
+    if not check["valid"]:
+        raise RuntimeError(f"Output validation failed: {check}")
+
+    return {
+        "ok": True,
+        "family": family,
+        "answer_path": str(answer_path),
+        "verify": verify_meta,
+        "validation": check,
+        "answer": plan["answer"],
+    }
