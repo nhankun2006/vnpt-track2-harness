@@ -1443,12 +1443,13 @@ def _annotate_screen(
 ):
     links_map = {}
     boxes_for_draw = {}
+    chrome = (with_links or with_controls) and _has_browser_chrome(raw_path)
     if with_links:
         scan_limit = max(max_links, 90 if dedupe_rows else max_links)
         detected = tools.detect_gui_links(raw_path, max_links=scan_limit)
         h, w = visual.pixels(raw_path).shape
         all_links = list(detected["header_links"]) + list(detected["table_links"])
-        if _has_browser_chrome(raw_path):
+        if chrome:
             all_links = [
                 item for item in all_links
                 if (int(item["bbox"][1]) + int(item["bbox"][3])) / 2.0 >= 86.0
@@ -1465,6 +1466,8 @@ def _annotate_screen(
     if with_controls:
         controls = visual.detect_form_controls(raw_path)
         for key, box in controls.items():
+            if chrome and (box[1] + box[3]) / 2 < 86:
+                continue
             boxes_for_draw[key] = box
             links_map[key] = [(box[0] + box[2]) // 2, (box[1] + box[3]) // 2]
     src_for_links = str(raw_path)
@@ -1511,7 +1514,7 @@ def _roster_panel(path, annotated, links):
     """Keep navigation at original coordinates. Present each row once with an unambiguous ID."""
     from PIL import Image, ImageDraw, ImageFont
 
-    _, _, rows = _table_rows(path)
+    gray, _, rows = _table_rows(path)
     if len(rows) < 2:
         return
     with Image.open(path) as original, Image.open(annotated) as marked:
@@ -1538,6 +1541,18 @@ def _roster_panel(path, annotated, links):
                 panel.paste(cell.resize((cell.width*2, 44)), (target, top+2))
             draw.line((83, top+48, width, top+48), fill="#aab8cb")
         panel.save(annotated)
+    return _table_key(gray, rows)
+
+
+def _table_key(gray, rows):
+    """Ignore browser animation while retaining scroll position and voucher identity."""
+    import hashlib
+
+    key = hashlib.sha256()
+    for x, y, edges in rows:
+        key.update(f"{x},{y}:".encode())
+        key.update((gray[y-10:y+9, max(0, x-35):edges[5]] < 155).tobytes())
+    return key.hexdigest()
 
 
 def _status_ink(gray, row, offset=0):
@@ -1556,10 +1571,10 @@ def _pager_links(blue, last):
             if start < x-50 or blue[line-11:line-1, start:end].sum() < 12:
                 continue
             if not blue[line+1, start:end].any():
-                x = (start + end) // 2
-                if not any(abs(x - prev[0]) < 6 for prev in links):
-                    links.append([x, line-5])
-    return links
+                center = (start + end) // 2
+                if not any(abs(center - prev[0]) < 6 for prev in links):
+                    links.append([center, line-5])
+    return sorted(links)
 
 
 def scan_pending_pages(sample, point, *, work_dir, base_url=None, token_file=None):
@@ -1589,21 +1604,32 @@ def scan_pending_pages(sample, point, *, work_dir, base_url=None, token_file=Non
     path = root / "audit_start.png"
     gc.screenshot(path, with_grid=False)
     page, scanned = 0, 0
+    visited = set()
+    previous_scroll = None
     for turn in range(32):
         gray, blue, rows = _table_rows(path)
         if not rows:
             return {"complete": False, "scanned": scanned}
-        scanned += len(rows)
+        key = _table_key(gray, rows)
+        at_bottom = key == previous_scroll
+        if key in visited and not at_bottom:
+            return {"complete": False, "scanned": scanned, "navigation_cycle": True}
+        visited.add(key)
+        if not at_bottom:
+            scanned += len(rows)
         for row in rows:
             if any(np.count_nonzero(status ^ _status_ink(gray, row, dy)) < status.sum() * tolerance
                    and np.count_nonzero(target ^ dept(gray, row, dy)) < target.sum() * .40
                    for dy in (0, -1, 1, -2, 2)):
                 return {"complete": False, "pending": list(row[:2]), "scanned": scanned}
-        path = root / f"audit_scroll_{turn}.png"
-        result = gc.act({"type": "key", "keys": ["Page_Down"]}, wait_after=.32,
-                        save_path=path, with_grid=False)
-        if result["viewport_changed"]:
-            continue
+        if not at_bottom:
+            path = root / f"audit_scroll_{turn}.png"
+            result = gc.act({"type": "key", "keys": ["Page_Down"]}, wait_after=.32,
+                            save_path=path, with_grid=False)
+            if result["viewport_changed"]:
+                previous_scroll = key
+                continue
+        previous_scroll = None
         links = _pager_links(blue, rows[-1])
         if page >= len(links):
             return {"complete": True, "pages": page+1, "scanned": scanned}
@@ -1614,7 +1640,7 @@ def scan_pending_pages(sample, point, *, work_dir, base_url=None, token_file=Non
         if not result["viewport_changed"]:
             return {"complete": False, "scanned": scanned}
         page += 1
-    raise RuntimeError("Voucher pagination did not converge")
+    return {"complete": False, "scanned": scanned, "navigation_cycle": True}
 
 
 def _return_link(path):
@@ -1708,8 +1734,7 @@ def prepare_gui_screen(
         dedupe_rows=dedupe_rows,
         max_links=max_links,
     )
-    if dedupe_rows and with_links:
-        _roster_panel(raw_path, ann_path, links_map)
+    table_key = _roster_panel(raw_path, ann_path, links_map) if dedupe_rows and with_links else None
     scrolled = False
     bottom_path = None
     bottom_annotated = None
@@ -1760,6 +1785,7 @@ def prepare_gui_screen(
         "path": str(raw_path),
         "annotated": ann_path,
         "selection": selection,
+        "table_key": table_key,
         "row_unchanged": bool(row_reference and _unchanged_row(raw_path, *row_reference)),
         "return_link": _return_link(raw_path) if with_controls else None,
         "sha256": tools._file_sha256(raw_path),

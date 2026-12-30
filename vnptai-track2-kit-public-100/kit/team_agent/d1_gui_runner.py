@@ -162,6 +162,49 @@ def _status_matches(actual_status: str, actual_reason: str | None, decision: str
     return True
 
 
+def _voucher_actions(info, det, decision, reason):
+    """Resolve a whole form on one screenshot. K labels are local to each viewport."""
+    fields = {
+        "dropdown": ("status_select_point", "save_point"),
+        "buttons": (f"{decision}_point",),
+    }
+    preferred = "dropdown" if info.get("ui_mode") == "dropdown" else "buttons"
+    bottom = bool(info.get("action_on_bottom") and det.get("scrolled"))
+    views = [bottom, not bottom] if det.get("scrolled") else [False]
+    for mode in sorted(fields, key=lambda name: name != preferred):
+        required = fields[mode] + (("reason_input_point",) if decision == "reject" else ())
+        for use_bottom in views:
+            links = det.get("bottom_links" if use_bottom else "links") or {}
+            # Absolute coordinates cannot be relocated to the other screenshot.
+            if use_bottom != bottom and any(not isinstance(info.get(k), str) for k in required):
+                continue
+            points = {k: _resolve_point(info.get(k), links) for k in required}
+            if any(not pt or pt[1] < 86 for pt in points.values()) or len({tuple(pt) for pt in points.values()}) != len(required):
+                continue
+            actions = []
+            if det.get("scrolled") and not use_bottom:
+                actions.append({"type": "key", "keys": ["Home"]})
+            if mode == "dropdown":
+                actions.extend([
+                    _click(points["status_select_point"]),
+                    {"type": "key", "keys": ["End" if decision == "reject" else "Down"]},
+                    {"type": "key", "keys": ["Return"]},
+                ])
+            if decision == "reject":
+                actions.extend([
+                    _click(points["reason_input_point"]),
+                    {"type": "key", "keys": ["ctrl", "a"]},
+                    {"type": "type", "text": reason},
+                ])
+            actions.append(_click(points[fields[mode][-1]]))
+            return actions, use_bottom, mode == "dropdown"
+    raise RuntimeError(f"No complete {decision} form on one viewport for {info.get('code')}")
+
+
+def _click(point):
+    return {"type": "click", "x": point[0], "y": point[1]}
+
+
 async def run_vision_workflow(
     instruction: str,
     root: str,
@@ -317,6 +360,10 @@ async def run_vision_workflow(
     # Phase 3: Iterate through all list pages, handling each target pending voucher.
     done: dict[str, dict] = {}
     attempted: set[str] = set()
+
+    def list_key(view):
+        return view.get("table_key") or view["sha256"]
+
     seen_list_hashes: set[str] = set()
     nav_back_pt: list[int] | None = _resolve_point(list_info.get("back_to_list"), screen.get("links") or {})
     pending_list_info = list_info
@@ -325,6 +372,7 @@ async def run_vision_workflow(
     max_pages = 8
 
     pending_reference = None
+    audit_round = 0
     while page_index < max_pages:
         if pending_list_info is None:
             list_screen = await call_helper(
@@ -358,7 +406,7 @@ async def run_vision_workflow(
                 if resolved_back:
                     nav_back_pt = resolved_back
 
-        page_hash = list_screen["sha256"]
+        page_hash = list_key(list_screen)
         next_page_ref = pending_list_info.get("next_page")
         page_vouchers = [
             v for v in (pending_list_info.get("vouchers") or [])
@@ -468,7 +516,7 @@ async def run_vision_workflow(
                         f"label='{code}_skip', with_links=False, with_grid=False, work_dir={work_dir!r}, **{conn_kw!r})"
                     )
                 continue
-            if seen_status != "pending" and info.get("ui_mode") == "buttons" and det.get("return_link"):
+            if seen_status != "pending" and det.get("return_link"):
                 # Plain layouts show both decision headings above the actual status line.
                 reread = await observe(
                     "Đọc đúng dòng Trạng thái hiện tại hoặc Tình trạng của chứng từ trên ảnh sạch. "
@@ -487,57 +535,7 @@ async def run_vision_workflow(
             if pending_reference is None and "row_unchanged" in list_screen:
                 pending_reference = (list_screen["path"], click_pt)
             decision, reason = compute_voucher_decision(info, policy)
-            want_bottom = bool(info.get("action_on_bottom"))
-            primary_controls = (det.get("bottom_links") or det.get("links") or {}) if (want_bottom and det.get("scrolled")) else (det.get("links") or {})
-            fallback_controls = det.get("links") or {} if (want_bottom and det.get("scrolled")) else (det.get("bottom_links") or {})
-
-            def _ctrl_pt(ref):
-                return _resolve_point(ref, primary_controls) or _resolve_point(ref, fallback_controls)
-
-            actions = []
-            if want_bottom and not det.get("scrolled"):
-                actions.append({"type": "key", "keys": ["End"]})
-            elif not want_bottom and det.get("scrolled"):
-                actions.append({"type": "key", "keys": ["Home"]})
-
-            if info.get("ui_mode") == "dropdown" and info.get("status_select_point") and info.get("save_point"):
-                sel_pt = _ctrl_pt(info.get("status_select_point"))
-                save_pt = _ctrl_pt(info.get("save_point"))
-                if not sel_pt or not save_pt:
-                    raise RuntimeError(f"Missing dropdown coordinates for {code}")
-                actions.extend([
-                    {"type": "click", "x": sel_pt[0], "y": sel_pt[1]},
-                    {"type": "key", "keys": ["End" if decision == "reject" else "Down"]},
-                    {"type": "key", "keys": ["Return"]},
-                ])
-                if decision == "reject":
-                    inp_pt = _ctrl_pt(info.get("reason_input_point"))
-                    if not inp_pt:
-                        raise RuntimeError(f"Missing reason input coordinate for {code}")
-                    actions.extend([
-                        {"type": "click", "x": inp_pt[0], "y": inp_pt[1]},
-                        {"type": "key", "keys": ["ctrl", "a"]},
-                        {"type": "type", "text": reason},
-                    ])
-                actions.append({"type": "click", "x": save_pt[0], "y": save_pt[1]})
-            elif decision == "approve":
-                app_pt = _ctrl_pt(info.get("approve_point"))
-                if not app_pt:
-                    raise RuntimeError(f"Missing approve button coordinate for {code}")
-                actions.append({"type": "click", "x": app_pt[0], "y": app_pt[1]})
-            else:
-                inp_pt = _ctrl_pt(info.get("reason_input_point"))
-                rej_pt = _ctrl_pt(info.get("reject_point"))
-                if not inp_pt or not rej_pt:
-                    raise RuntimeError(f"Missing reject input/button coordinates for {code}")
-                actions.extend([
-                    {"type": "click", "x": inp_pt[0], "y": inp_pt[1]},
-                    {"type": "key", "keys": ["ctrl", "a"]},
-                    {"type": "type", "text": reason},
-                    {"type": "click", "x": rej_pt[0], "y": rej_pt[1]},
-                ])
-
-            dropdown = info.get("ui_mode") == "dropdown"
+            actions, want_bottom, dropdown = _voucher_actions(info, det, decision, reason)
             attempted.add(code)
             after = await call_helper(
                 f"d1_gui.prepare_gui_screen({actions!r}, label={f'{code}_after'!r}, "
@@ -573,7 +571,7 @@ async def run_vision_workflow(
                     if c_action in ("approve", "reject") and c_action != decision:
                         raise RuntimeError(f"Confirmation modal action mismatch for {code}: expected {decision}, got {c_action}")
                     c_pt = _resolve_point(data.get("confirm_point"), screen_obj.get("links") or {})
-                    if not c_pt:
+                    if not c_pt or c_pt[1] < 86:
                         raise RuntimeError(f"Missing confirm button coordinate for {code}")
                     screen_obj = await call_helper(
                         f"d1_gui.prepare_gui_screen([{{'type': 'click', 'x': {c_pt[0]}, 'y': {c_pt[1]}}}], "
@@ -598,14 +596,17 @@ async def run_vision_workflow(
                 recheck_screen = await call_helper(
                     f"d1_gui.prepare_gui_screen([{{'type': 'key', 'keys': ['Home']}}], "
                     f"label={f'{code}_{label_suffix}'!r}, with_links=True, with_controls=True, with_grid=True, "
-                    f"check_scroll=True, max_links=15, wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
+                    f"check_scroll=True, read_selection={dropdown!r}, max_links=15, wait_after=0.25, work_dir={work_dir!r}, **{conn_kw!r})"
                 )
-                clean_imgs = _unique_paths(recheck_screen.get("path"), recheck_screen.get("bottom_path"))
+                clean_imgs = _unique_paths(
+                    recheck_screen.get("path"), recheck_screen.get("bottom_path"), recheck_screen.get("selection")
+                )
                 if not clean_imgs:
                     clean_imgs = _unique_paths(recheck_screen.get("annotated"))
                 data = await observe(
                     f"Kiểm tra lại trạng thái hiện tại của phiếu {code} từ ảnh gốc sạch (phần trên và phần dưới nếu có). "
                     "Đọc trạng thái THỰC TẾ từ dòng Trạng thái / Kết quả / thông báo vừa lưu (KHÔNG đọc nhầm tab menu 'Chờ duyệt'). "
+                    "Nếu có ảnh phóng to ô TT, đọc riêng giá trị đang chọn (CD chờ, DD đã duyệt, TC từ chối) và mã bên cạnh. "
                     "Kiểm tra xem biểu mẫu Duyệt/Từ chối/Lưu còn thao tác được hay đã khóa/ẩn. "
                     "Giữ nguyên dấu gạch dưới '_' trong mã lý do (ví dụ VUOT_HAN_MUC). "
                     'Trả JSON: {"code": "PC-...", "status": "Đã duyệt/Từ chối/Chờ duyệt", '
@@ -621,13 +622,15 @@ async def run_vision_workflow(
             actual_reason = check_data.get("reason")
 
             # Clean raw top+bottom recheck BEFORE retrying, preventing false retries when overlays hid saved status.
-            if not _status_matches(actual_status, actual_reason, decision, reason):
+            if (not _status_matches(actual_status, actual_reason, decision, reason)
+                    or check_data.get("code") not in (None, "", code)):
                 after, check_data = await _clean_recheck("recheck_pre")
                 actual_status = _normalize_status(check_data.get("status"))
                 actual_reason = check_data.get("reason")
 
             # Bounded safe retry ONLY when status is explicitly still pending AND form is still editable.
-            if not dropdown and actual_status == "pending" and check_data.get("form_still_editable") is not False:
+            if (not dropdown and actual_status == "pending" and check_data.get("code") in (None, "", code)
+                    and check_data.get("form_still_editable") is not False):
                 use_bottom = bool(want_bottom and after.get("scrolled") and after.get("bottom_annotated"))
                 retry_img = after["bottom_annotated"] if use_bottom else after["annotated"]
                 retry_links = (after.get("bottom_links") or after.get("links") or {}) if use_bottom else (after.get("links") or {})
@@ -641,7 +644,7 @@ async def run_vision_workflow(
                     {"action_point"},
                 )
                 r_pt = _resolve_point(retry_info.get("action_point"), retry_links)
-                if r_pt:
+                if r_pt and r_pt[1] >= 86:
                     r_actions = []
                     if use_bottom and not after.get("bottom_path"):
                         r_actions.append({"type": "key", "keys": ["End"]})
@@ -649,12 +652,14 @@ async def run_vision_workflow(
                         r_actions.append({"type": "key", "keys": ["End"]})
                     if decision == "reject" and not retry_info.get("reason_already_filled"):
                         r_inp = _resolve_point(retry_info.get("reason_input_point"), retry_links)
-                        if r_inp:
+                        if r_inp and r_inp[1] >= 86 and r_inp != r_pt:
                             r_actions.extend([
                                 {"type": "click", "x": r_inp[0], "y": r_inp[1]},
                                 {"type": "key", "keys": ["ctrl", "a"]},
                                 {"type": "type", "text": reason},
                             ])
+                        else:
+                            raise RuntimeError(f"Missing distinct retry reason input for {code}")
                     r_actions.append({"type": "click", "x": r_pt[0], "y": r_pt[1]})
                     after = await call_helper(
                         f"d1_gui.prepare_gui_screen({r_actions!r}, label={f'{code}_retry'!r}, "
@@ -671,7 +676,8 @@ async def run_vision_workflow(
                         actual_status = _normalize_status(check_data.get("status"))
                         actual_reason = check_data.get("reason")
 
-            if not _status_matches(actual_status, actual_reason, decision, reason):
+            if (not _status_matches(actual_status, actual_reason, decision, reason)
+                    or check_data.get("code") not in (None, "", code)):
                 raise RuntimeError(
                     f"Unconfirmed write for {code}: expected {decision}/{reason}, "
                     f"observed status={check_data.get('status')!r}, reason={actual_reason!r}"
@@ -723,8 +729,9 @@ async def run_vision_workflow(
                 if audit.get("complete"):
                     break
             # Re-verify current page has no remaining pending target rows before leaving it.
+            audit_round += 1
             list_screen = await call_helper(
-                f"d1_gui.prepare_gui_screen(label='list_audit_p{page_index}', with_links=True, with_grid=True, "
+                f"d1_gui.prepare_gui_screen(label='list_audit_p{page_index}_{audit_round}', with_links=True, with_grid=True, "
                 f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
             )
             audit_info = await observe(
@@ -741,7 +748,7 @@ async def run_vision_workflow(
                 screen = list_screen
                 continue
             next_page_ref = audit_info.get("next_page")
-            seen_list_hashes.add(list_screen["sha256"])
+            seen_list_hashes.add(list_key(list_screen))
 
         next_pt = _resolve_point(next_page_ref, list_screen.get("links") or {})
         pending_list_info = None
@@ -751,9 +758,7 @@ async def run_vision_workflow(
                 f"label='list_next_{page_index + 1}', with_links=True, with_grid=True, "
                 f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
             )
-            if next_screen["sha256"] not in seen_list_hashes and (
-                next_screen["viewport_changed"] or next_screen["sha256"] != list_screen["sha256"]
-            ):
+            if list_key(next_screen) not in seen_list_hashes:
                 page_index += 1
                 list_screen = next_screen
                 screen = next_screen
@@ -773,9 +778,7 @@ async def run_vision_workflow(
             f"label='list_pgdn_{page_index + 1}', with_links=True, with_grid=True, "
             f"dedupe_rows=True, max_links=50, work_dir={work_dir!r}, **{conn_kw!r})"
         )
-        if pg_screen["sha256"] not in seen_list_hashes and (
-            pg_screen["viewport_changed"] or pg_screen["sha256"] != list_screen["sha256"]
-        ):
+        if list_key(pg_screen) not in seen_list_hashes:
             page_index += 1
             list_screen = pg_screen
             screen = pg_screen
