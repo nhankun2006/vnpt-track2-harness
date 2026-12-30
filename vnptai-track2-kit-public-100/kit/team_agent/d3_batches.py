@@ -220,7 +220,8 @@ def prepare(family, work, root=Path("/app")):
         else:
             kind, question = SUPPLEMENTS[family][1:]
         scans = tools.build_visual_sheets(extra, work, prefix=kind, base_dir=root,
-                                          items_per_sheet=4, max_dim=3000, focus_tables=family in (PII, CONFIG),
+                                          items_per_sheet=6 if family == PII else 4,
+                                          max_dim=3000, focus_tables=family in (PII, CONFIG),
                                           drop_rejected=family == PII)
         for sheet in scans:
             if family == CLEAN:
