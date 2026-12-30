@@ -153,6 +153,35 @@ class MockMultiPageDesktop:
 
 
 class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
+    def test_mislabeled_buttons_use_complete_dropdown_on_one_view(self):
+        info = dict(ui_mode="buttons", action_on_bottom=True, status_select_point="K4",
+                    reason_input_point="K5", save_point="K2", reject_point=None)
+        det = dict(scrolled=True, links={"K2": [60, 142]},
+                   bottom_links={"K2": [66, 534], "K4": [59, 604], "K5": [444, 604]})
+        actions, bottom = d1_gui_runner._voucher_actions(info, det, "reject", "MISSING")
+        self.assertTrue(bottom)
+        self.assertEqual([(a["x"], a["y"]) for a in actions if a["type"] == "click"],
+                         [(59, 604), (444, 604), (66, 534)])
+        self.assertEqual(actions[1]["keys"], ["End"])
+        self.assertEqual(actions[-2]["text"], "MISSING")
+        info["action_on_bottom"] = False
+        actions, bottom = d1_gui_runner._voucher_actions(info, det, "approve", None)
+        self.assertTrue(bottom)
+        self.assertEqual(actions[1]["keys"], ["Down"])
+        self.assertEqual(actions[-1]["y"], 534)
+        del det["bottom_links"]["K2"]
+        with self.assertRaisesRegex(RuntimeError, "one viewport"):
+            d1_gui_runner._voucher_actions(info, det, "reject", "MISSING")
+
+    def test_mislabeled_dropdown_uses_distinct_buttons(self):
+        info = dict(ui_mode="dropdown", status_select_point="K1", save_point="K1",
+                    reject_point="K3", reason_input_point="K2")
+        det = dict(links={"K1": [120, 180], "K2": [240, 180], "K3": [300, 180]})
+        actions, bottom = d1_gui_runner._voucher_actions(info, det, "reject", "LIMIT")
+        self.assertFalse(bottom)
+        self.assertEqual(actions[-1], {"type": "click", "x": 300, "y": 180})
+        self.assertNotIn(["End"], [a.get("keys") for a in actions])
+
     def test_compute_voucher_decision_rules_and_priority(self):
         policy = {
             "limit": 10_000_000,

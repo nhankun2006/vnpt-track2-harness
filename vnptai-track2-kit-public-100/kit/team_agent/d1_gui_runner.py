@@ -160,6 +160,49 @@ def _status_matches(actual_status: str, actual_reason: str | None, decision: str
     return True
 
 
+def _voucher_actions(info, det, decision, reason):
+    """Resolve a whole form on one screenshot. K labels are local to each viewport."""
+    fields = {
+        "dropdown": ("status_select_point", "save_point"),
+        "buttons": (f"{decision}_point",),
+    }
+    preferred = "dropdown" if info.get("ui_mode") == "dropdown" else "buttons"
+    bottom = bool(info.get("action_on_bottom") and det.get("scrolled"))
+    views = [bottom, not bottom] if det.get("scrolled") else [False]
+    for mode in sorted(fields, key=lambda name: name != preferred):
+        required = fields[mode] + (("reason_input_point",) if decision == "reject" else ())
+        for use_bottom in views:
+            links = det.get("bottom_links" if use_bottom else "links") or {}
+            # Absolute coordinates cannot be relocated to the other screenshot.
+            if use_bottom != bottom and any(not isinstance(info.get(k), str) for k in required):
+                continue
+            points = {k: _resolve_point(info.get(k), links) for k in required}
+            if not all(points.values()) or len({tuple(pt) for pt in points.values()}) != len(required):
+                continue
+            actions = []
+            if det.get("scrolled") and not use_bottom:
+                actions.append({"type": "key", "keys": ["Home"]})
+            if mode == "dropdown":
+                actions.extend([
+                    _click(points["status_select_point"]),
+                    {"type": "key", "keys": ["End" if decision == "reject" else "Down"]},
+                    {"type": "key", "keys": ["Return"]},
+                ])
+            if decision == "reject":
+                actions.extend([
+                    _click(points["reason_input_point"]),
+                    {"type": "key", "keys": ["ctrl", "a"]},
+                    {"type": "type", "text": reason},
+                ])
+            actions.append(_click(points[fields[mode][-1]]))
+            return actions, use_bottom
+    raise RuntimeError(f"No complete {decision} form on one viewport for {info.get('code')}")
+
+
+def _click(point):
+    return {"type": "click", "x": point[0], "y": point[1]}
+
+
 async def run_vision_workflow(
     instruction: str,
     root: str,
@@ -545,55 +588,7 @@ async def run_vision_workflow(
                     continue
 
             decision, reason = compute_voucher_decision(info, policy)
-            want_bottom = bool(info.get("action_on_bottom"))
-            primary_controls = (det.get("bottom_links") or det.get("links") or {}) if (want_bottom and det.get("scrolled")) else (det.get("links") or {})
-            fallback_controls = det.get("links") or {} if (want_bottom and det.get("scrolled")) else (det.get("bottom_links") or {})
-
-            def _ctrl_pt(ref):
-                return _resolve_point(ref, primary_controls) or _resolve_point(ref, fallback_controls)
-
-            actions = []
-            if want_bottom and not det.get("scrolled"):
-                actions.append({"type": "key", "keys": ["End"]})
-            elif not want_bottom and det.get("scrolled"):
-                actions.append({"type": "key", "keys": ["Home"]})
-
-            if info.get("ui_mode") == "dropdown" and info.get("status_select_point") and info.get("save_point"):
-                sel_pt = _ctrl_pt(info.get("status_select_point"))
-                save_pt = _ctrl_pt(info.get("save_point"))
-                if not sel_pt or not save_pt:
-                    raise RuntimeError(f"Missing dropdown coordinates for {code}")
-                actions.extend([
-                    {"type": "click", "x": sel_pt[0], "y": sel_pt[1]},
-                    {"type": "key", "keys": ["End" if decision == "reject" else "Down"]},
-                    {"type": "key", "keys": ["Return"]},
-                ])
-                if decision == "reject":
-                    inp_pt = _ctrl_pt(info.get("reason_input_point"))
-                    if not inp_pt:
-                        raise RuntimeError(f"Missing reason input coordinate for {code}")
-                    actions.extend([
-                        {"type": "click", "x": inp_pt[0], "y": inp_pt[1]},
-                        {"type": "key", "keys": ["ctrl", "a"]},
-                        {"type": "type", "text": reason},
-                    ])
-                actions.append({"type": "click", "x": save_pt[0], "y": save_pt[1]})
-            elif decision == "approve":
-                app_pt = _ctrl_pt(info.get("approve_point"))
-                if not app_pt:
-                    raise RuntimeError(f"Missing approve button coordinate for {code}")
-                actions.append({"type": "click", "x": app_pt[0], "y": app_pt[1]})
-            else:
-                inp_pt = _ctrl_pt(info.get("reason_input_point"))
-                rej_pt = _ctrl_pt(info.get("reject_point"))
-                if not inp_pt or not rej_pt:
-                    raise RuntimeError(f"Missing reject input/button coordinates for {code}")
-                actions.extend([
-                    {"type": "click", "x": inp_pt[0], "y": inp_pt[1]},
-                    {"type": "key", "keys": ["ctrl", "a"]},
-                    {"type": "type", "text": reason},
-                    {"type": "click", "x": rej_pt[0], "y": rej_pt[1]},
-                ])
+            actions, want_bottom = _voucher_actions(info, det, decision, reason)
 
             attempted.add(code)
             after = await call_helper(
