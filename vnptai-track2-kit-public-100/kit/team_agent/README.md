@@ -33,13 +33,16 @@ Trong `run()`, khi đã nạp đủ thư viện offline, agent dùng `d3_batches
 
 Khi đọc lại cùng dữ kiện, Python có thể tái tạo đầu ra mà không gọi model. Khi đọc ảnh mới, model vẫn có thể nhận sai dấu hoặc nội dung. Kiểm tra cấu trúc không thay thế điểm BTC. Xem [thông báo của BTC](../../../docs/BTC_GROUND_TRUTH.md) về dữ liệu và giới hạn thời gian.
 
-## D1 cập nhật giá hàng loạt
+## D1 kiến trúc Agentic Harness 4 lớp
 
-Một nhánh `d1.cap-nhat-gia-hang-loat` dùng chung cho bảng đã duyệt, thông báo PDF và thông báo PNG. Bảng và PDF chạy trong một lần `execute`. PNG cần thêm một lượt model chép bảng. Cần gói offline có `pypdf`, `requests` và `bs4`.
+Bốn nhóm D1 (`d1.cap-nhat-gia-hang-loat`, `d1.dieu-chinh-ton-kho`, `d1.nhap-kho-theo-giao-hang`, `d1.duyet-phieu-chi-gui`) đã được chuyển sang kiến trúc 4 lớp giống D3 thay cho các solver oracle cứng cũ:
 
-`oracle_prices.py` đọc quy chế từng bài, ghép mã cửa hàng hoặc cặp nhà cung cấp và mã hàng NCC, rồi tính giá và áp dụng ngoại lệ theo thứ tự trong quy chế. `price_shop.py` xử lý phân trang và lưu giá. Solver lưu trạng thái ban đầu trong thư mục tạm của Code Mode và đối chiếu toàn bộ danh mục sau khi ghi. Nếu gặp lỗi kết nối, solver đọc lại danh mục trước khi thử tiếp. Khi chưa đủ thông tin và chưa ghi gì, agent quay về luồng mặc định.
+1. **System Prompt cô lập**: `_d1_system_guidance(family)` trong `agent.py` chỉ chèn cho 4 dạng D1 (phân biệt chế độ Web ERP dùng `/app/.session` và Desktop GUI dùng `/app/.gui_token`).
+2. **4 Skill chuyên biệt**: `d1_cap_nhat_gia_hang_loat`, `d1_dieu_chinh_ton_kho`, `d1_nhap_kho_theo_giao_hang`, `d1_duyet_phieu_chi_gui` dưới `team_agent/skills/`, load qua `search_skill` hoặc `tools.search_skill`.
+3. **Reusable Toolkit (`team_agent/d1_tools.py`)**: Top-level stdlib, lazy-import `requests`/`bs4`/`pypdf`/`PIL`. Gồm `ErpClient` tự xử lý trang xác nhận 2 bước (`xac_nhan=1`, khắc phục #51), crop/zoom ảnh chứng từ + `clean_count_rows` (#52) + `normalize_delivery_notes` (#53), `GuiClient` có so sánh ảnh màn hình + lưới tọa độ + PDF-open gate + repetition/no-progress guard (#50), và `validate_d1_output`. Không có hàm `solve()`.
+4. **LLM Orchestration**: Vòng lặp agent chuẩn thực hiện `Read-All → Compute & Cross-Check → Write Once → Verify Post-State → Write & Validate answer.json`.
 
-Chạy `.venv/bin/python -m unittest team_agent.tests.test_oracle_prices` để kiểm tra bằng dữ liệu giả lập. Cần benchmark riêng để xác nhận việc đọc ảnh và lưu giá trên hệ thống của đề.
+Chạy `.venv/bin/python -m unittest team_agent.tests.test_d1_tools team_agent.tests.test_d1_agentic` để kiểm thử offline (gồm mock server `/quan-ly` và desktop GUI). Cần benchmark riêng trên model thật để đo độ chính xác và số step.
 
 ## D4 phiếu thu và hóa đơn ảnh
 

@@ -50,12 +50,15 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
 import tools
 from tools import checkpoint
 from oracle_interviews import solve
-from oracle_prices import recognize
-assert recognize("unknown") is None
+import d1_tools
+assert len(d1_tools.D1_FAMILIES) == 4
 assert solve({}, 2) == {}
 assert 'batch_html' in tools.search_skill(name='batch_processing')
 import d5_screen
 assert 'd5_screen.capture' in tools.search_skill(name='d5_desktop')
+import oracle_duyet_phieu_chi_gui as gui_shim
+assert gui_shim.click is d1_tools.gui_click and gui_shim.desktop is d1_tools.gui_desktop_batch
+assert not hasattr(gui_shim, 'Review') and not hasattr(gui_shim, 'PROMPT')
 checkpoint('partial', {'rows': 4})
 tools.save_script('calc', "value = tools.restore('partial')['rows'] * 2")
 """))

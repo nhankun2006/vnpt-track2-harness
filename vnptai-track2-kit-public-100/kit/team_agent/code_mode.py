@@ -17,6 +17,10 @@ AVAILABLE_SKILLS = (
     'table_manipulate',
     'batch_processing',
     'd5_desktop',
+    'd1_cap_nhat_gia_hang_loat',
+    'd1_dieu_chinh_ton_kho',
+    'd1_nhap_kho_theo_giao_hang',
+    'd1_duyet_phieu_chi_gui',
     'd3_don_thu_muc_chung',
     'd3_khoi_phuc_sao_luu',
     'd3_phan_tich_nhat_ky',
@@ -54,6 +58,15 @@ def run(helper_path, skill_path, encoded_code, root):
     if (Path(code_dir) / 'd3_tools.py').is_file():
         import d3_tools as _d3_tools
         tools.d3 = _d3_tools
+    if (Path(code_dir) / 'd1_tools.py').is_file():
+        import d1_tools as _d1_tools
+        tools.d1 = _d1_tools
+    if (Path(code_dir) / 'd1_resolvers.py').is_file():
+        import d1_resolvers as _d1_resolvers
+        tools.d1_resolvers = _d1_resolvers
+    if (Path(code_dir) / 'd1_gui.py').is_file():
+        import d1_gui as _d1_gui
+        tools.d1_gui = _d1_gui
     sys.modules['tools'] = tools
     source = base64.urlsafe_b64decode(encoded_code).decode('utf-8')
     namespace = {'__name__': '__main__', 'tools': tools, 'search_skill': search_skill,
