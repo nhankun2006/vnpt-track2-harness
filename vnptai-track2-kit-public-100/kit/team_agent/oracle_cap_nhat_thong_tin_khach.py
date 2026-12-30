@@ -1,7 +1,7 @@
 """D5 desktop workflow. Only screenshot-derived facts are accepted as input."""
 import re
 
-from team_agent.oracle_duyet_phieu_chi_gui import click
+from team_agent.d1_tools import gui_click as click
 
 
 def decision(mst, certificate, stamp, address):
