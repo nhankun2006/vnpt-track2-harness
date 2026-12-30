@@ -1106,7 +1106,7 @@ def _parse_json_relaxed(text: str):
     return obj
 
 
-def normalize_delivery_notes(raw_data, *, expected_count: int | None = None) -> dict:
+def normalize_delivery_notes(raw_data, *, expected_count: int | None = None, strict: bool = False) -> dict:
     """Normalize delivery-note JSON in any outer wrapper shape (#53).
 
     Supports:
@@ -1174,7 +1174,7 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None) -> 
         vendor = str(_dict_get_any(note, ("vendor", "ben_giao", "supplier", "nha_cung_cap"), "") or "").strip()
         tax_raw = _dict_get_any(note, ("tax", "mst", "tax_code", "ma_so_thue"), "")
         tax = "" if tax_raw is None else str(tax_raw).strip()
-        final_raw = _dict_get_any(note, ("final", "giao_lan_cuoi", "is_final"), False)
+        final_raw = _dict_get_any(note, ("final", "giao_lan_cuoi", "is_final"), None if strict else False)
         if type(final_raw) is bool:
             final = final_raw
         elif isinstance(final_raw, str) and final_raw.strip().lower() in ("true", "false"):
@@ -1183,12 +1183,14 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None) -> 
             errors.append(f"Note {n_idx} ({ref or '?'}): 'final' must be boolean, got {final_raw!r}")
             final = False
 
+        if strict and (not vendor or not isinstance(tax_raw, str) or not re.fullmatch(r"\d+(?:-\d+)?", tax)):
+            errors.append(f"Note {n_idx} ({ref}): check supplier and tax ID (keep leading zeros)")
         if not ref:
             errors.append(f"Note {n_idx}: missing delivery note reference ('ref')")
-        elif ref in seen_refs:
+        elif ref.casefold() in seen_refs:
             errors.append(f"Note {n_idx}: duplicate delivery note reference {ref!r}")
         else:
-            seen_refs.add(ref)
+            seen_refs.add(ref.casefold())
 
         raw_lines = _dict_get_any(note, ("lines", "items", "dong"), [])
         if not isinstance(raw_lines, list) or not raw_lines:
@@ -1202,17 +1204,17 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None) -> 
                 order = str(_dict_get_any(line, ("order", "don_mua", "po", "so_don_mua"), "") or "").strip()
                 sku = re.sub(r"\s*-\s*", "-", str(_dict_get_any(line, ("sku", "ma_hang"), "") or "").strip())
                 actual_raw = _dict_get_any(line, ("actual", "thuc_nhan", "received"))
-                broken_raw = _dict_get_any(line, ("broken", "hong", "damaged"), 0)
+                broken_raw = _dict_get_any(line, ("broken", "hong", "damaged"), ... if strict else 0)
             elif isinstance(line, (list, tuple)) and len(line) in (3, 4):
                 order = str(line[0] or "").strip()
                 sku = re.sub(r"\s*-\s*", "-", str(line[1] or "").strip())
                 actual_raw = line[2]
-                broken_raw = line[3] if len(line) == 4 else 0
+                broken_raw = line[3] if len(line) == 4 else ... if strict else 0
             else:
                 errors.append(f"Note {n_idx} line {l_idx}: expected [order, sku, actual, broken] or dict")
                 continue
 
-            if not order or not sku:
+            if not order or not sku or (strict and not re.fullmatch(r"DMH-\d+", order)):
                 errors.append(f"Note {n_idx} ({ref}) line {l_idx}: missing order or sku")
                 continue
             try:
@@ -1242,6 +1244,7 @@ def normalize_delivery_notes(raw_data, *, expected_count: int | None = None) -> 
         normalized.append(
             {
                 "ref": ref,
+                **({"source": note["source"]} if isinstance(note.get("source"), str) else {}),
                 "vendor": vendor,
                 "tax": tax,
                 "final": final,
@@ -2239,8 +2242,11 @@ def read_table_records(path: str | Path, *, sheet: str | None = None, delimiter:
     return records
 
 
-def voucher_report(approved_amounts: dict, rejected: dict) -> dict:
+def voucher_report(approved_amounts: dict, rejected: dict, *, target_codes=None) -> dict:
     """Build a report from visually confirmed voucher codes, amounts and rejection decisions."""
+    actual = set(approved_amounts) | set(rejected)
+    if not actual or (target_codes is not None and actual != set(target_codes)):
+        raise ValueError("Verified vouchers must cover the entire non-empty target roster")
     amounts = [parse_vnd_int(v) for v in approved_amounts.values()]
     if any(v < 0 for v in amounts):
         raise ValueError("Check negative approved amounts against the voucher images")
@@ -2474,6 +2480,10 @@ def validate_d1_answer(family: str, data: object, *, instruction: str = "",
                         errors.append(f"Invalid reason code for {code!r}: {reason!r} (must be single code without '|')")
             if isinstance(approved, list) and all(isinstance(x, str) for x in approved) and isinstance(rejected, dict):
                 overlap = sorted(set(approved) & set(rejected))
+                if not approved and not rejected:
+                    errors.append("Voucher report must cover a non-empty target roster")
+                if not approved and total != 0:
+                    errors.append("tong_tien_duyet must be zero when no vouchers were approved")
                 if overlap:
                     errors.append(f"Vouchers appear in both da_duyet and tu_choi: {overlap}")
                 if len(approved) != len(set(approved)):

@@ -63,6 +63,9 @@ def run(helper_path, skill_path, encoded_code, root):
     if (Path(code_dir) / 'd1_resolvers.py').is_file():
         import d1_resolvers as _d1_resolvers
         tools.d1_resolvers = _d1_resolvers
+    if (Path(code_dir) / 'd1_gui.py').is_file():
+        import d1_gui as _d1_gui
+        tools.d1_gui = _d1_gui
     sys.modules['tools'] = tools
     source = base64.urlsafe_b64decode(encoded_code).decode('utf-8')
     namespace = {'__name__': '__main__', 'tools': tools, 'search_skill': search_skill,

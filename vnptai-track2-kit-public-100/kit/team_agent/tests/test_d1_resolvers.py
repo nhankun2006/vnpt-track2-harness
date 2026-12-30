@@ -679,7 +679,7 @@ class MultiSkinStocktakeAndDeliveryTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, _ServerFixture(Handler) as srv:
             root = Path(tmp)
             files_dir = root / "files"
-            _make_minimal_pdf(files_dir / "quy_trinh_nhap_kho.pdf", "QUY TRINH\n1. DON_MUA_KHONG_HOP_LE\n2. SAI_NCC")
+            _make_minimal_pdf(files_dir / "quy_trinh_nhap_kho.pdf", "QUY TRINH\n1. DON_MUA_KHONG_HOP_LE (da huy, da dong)\n2. SAI_NCC\nHONG: ...\nGIAO_THUA: ...\nGIAO_THIEU: ...\n3. Dong don mua neu giao lan cuoi.")
             cookie_file = root / ".session"
             cookie_file.write_text(cookie, encoding="utf-8")
             snap_path = root / "snap.json"
@@ -695,13 +695,16 @@ class MultiSkinStocktakeAndDeliveryTests(unittest.TestCase):
                 snapshot_path=snap_path,
                 work_dir=root / "work",
             )
+            fixture = d1_resolvers.load_snapshot(snap_path)
+            fixture["counts"]["delivery_files"] = 3
+            d1_resolvers.d1_tools.write_json_checked(snap_path, fixture)
             # Outer array shape from #53 + leading-zero tax code!
             raw_notes = [
                 {"notes": [{"ref": "PG-1", "vendor": "Cty Alpha", "tax": "0102030405", "final": True, "lines": [["DMH-100", "M1", 12, 1], ["DMH-100", "M2", 3, "—"]]}]},
                 {"notes": [{"ref": "PG-2", "vendor": "Cty Alpha", "tax": "0102030405", "final": False, "lines": [["DMH-101", "M1", 4, 0]]}]},
                 {"notes": [{"ref": "PG-3", "vendor": "Cty Beta", "tax": "9999999999", "final": False, "lines": [["DMH-102", "M2", 2, 0]]}]},
             ]
-            # Verify perturbation: turning check_supplier_mismatch OFF changes PG-3 from rejected to accepted.
+            # Explicit opt-out conflicts with a policy that requires SAI_NCC.
             dry_on = d1_resolvers.resolve_delivery_notes(
                 snap_path,
                 raw_notes,
@@ -721,9 +724,8 @@ class MultiSkinStocktakeAndDeliveryTests(unittest.TestCase):
                 {"check_supplier_mismatch": False, "allow_close_order": False, "include_total_value": False},
                 plan_path=root / "plan_off.json",
             )
-            self.assertTrue(dry_off["ok"], dry_off)
-            self.assertNotIn("tong_gia_tri_nhap", dry_off["answer"])
-            self.assertEqual(dry_off["answer"]["tu_choi"], [{"phieu_giao": "PG-2", "ma_ly_do": "DON_MUA_KHONG_HOP_LE"}])
+            self.assertFalse(dry_off["ok"], dry_off)
+            self.assertIn("SAI_NCC", dry_off["errors"][0])
 
             # Commit dry_on plan with 2-step confirm for BOTH receipt and close!
             out = d1_resolvers.commit_and_verify_web_task(
@@ -1023,7 +1025,7 @@ class HybridPatchRegressionTests(unittest.TestCase):
             }
             dr = d1_resolvers.resolve_delivery_notes(
                 d_snap, {"notes": [{"ref": "PG-1", "vendor": "NCC", "tax": "0101", "final": False, "lines": [["DMH-1", "M1", 8, 0]]}]},
-                {}, plan_path=root / "d.json",
+                {"discrepancy_codes": ["GIAO_THIEU"]}, plan_path=root / "d.json",
             )
             self.assertTrue(dr["ok"])
             self.assertEqual(len(dr["preview"]), 1)

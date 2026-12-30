@@ -4,18 +4,16 @@ All top-level imports are Python standard library modules plus ``d1_tools``.
 Optional bundled dependencies (`bs4`, `pypdf`, `PIL`, `requests`) are imported
 lazily inside the functions that need them.
 
-Design rule: NO hardcoded business rules, loss rates, rounding steps, reason codes,
-or seed/task-ID branches. The LLM reads ``instruction.md`` and the task's policy PDF
-(plus any PNG images via ``view_image``), decides all rules and parameters, and passes
-them into ``resolve_*`` via ``policy_params`` for deterministic dry-run, commit and
-post-write verification.
+Resolvers use the original instruction, collected documents and live app data.
+Explicit policy clauses are parsed when possible. The reader supplies image
+transcriptions and parameters for clauses that need interpretation.
 """
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import json
 from pathlib import Path
 import re
@@ -629,24 +627,43 @@ def snapshot_summary(snapshot_or_path=DEFAULT_SNAPSHOT_PATH) -> dict:
 
 
 def _parse_delivery_pdf(text: str) -> dict:
-    """Extract candidate delivery note dict from PDF text."""
-    ref_m = re.search(r"Số:\s*(\S+)", text)
-    vendor_m = re.search(r"Bên giao:\s*(.+?)\s*·\s*Mã số thuế:\s*(\d+)", text)
-    order_m = re.search(r"đơn đặt hàng số:\s*(DMH-\d+)", text, flags=re.I)
-    order_code = order_m.group(1).upper() if order_m else ""
-    lines: list[list] = []
-    for m in re.finditer(r"(?m)^\s*(\d+)\s+([\w.-]+)\s+.+?\s+(\d+)\s*$", text):
-        if order_code:
-            lines.append([order_code, m.group(2).strip(), int(m.group(3)), 0])
-    flat = " ".join(text.split()).casefold()
-    is_final = any(tok in flat for tok in ("giao lần cuối", "không giao tiếp"))
-    return {
-        "ref": ref_m.group(1).strip() if ref_m else "",
-        "vendor": vendor_m.group(1).strip() if vendor_m else "",
-        "tax": vendor_m.group(2).strip() if vendor_m else "",
-        "final": is_final,
-        "lines": lines,
-    }
+    """Extract clear printed rows. Request file-local review for ambiguous layouts."""
+    ref_m = re.search(r"(?im)^\s*Số:\s*(\S+)", text)
+    vendor_m = re.search(r"Bên giao:\s*(.+?)\s*(?:·|[\r\n]+)\s*Mã số thuế:\s*(\d+(?:-\d+)?)", text, re.I)
+    flat = d1_tools._norm_key(text)
+    codes = set(_ORDER_CODE_RE.findall(text.upper()))
+    lines = []
+    header = next((d1_tools._norm_key(line) for line in text.splitlines() if re.match(r"^\s*STT\b", line, re.I)), "")
+    broken_column = bool(re.search(r"\bhong\b", header))
+    multiple_quantities = broken_column and "so luong giao" in flat and "thuc nhan" in flat
+    is_final = bool(re.search(r"\b(?:giao lan cuoi|khong giao tiep)\b", flat))
+    final_ambiguous = bool(re.search(r"\b(?:khong phai|chua phai) (?:la )?(?:giao )?lan cuoi", flat))
+    table = re.split(r"(?im)^\s*(?:Ghi chú của bên giao|Người giao hàng|Thủ kho bên nhận)", text, maxsplit=1)[0]
+    for match in re.finditer(r"(?m)^[ \t]*\d+[ \t]+([^\n]+)$", table):
+        fields = match[1].split()
+        row_orders = [word for word in fields if _ORDER_CODE_RE.fullmatch(word)]
+        if len(row_orders) == 1:
+            order = row_orders[0]
+            fields.remove(order)
+        elif len(codes) == 1 and not row_orders:
+            order = next(iter(codes))
+        else:
+            break
+        cols = 3 if multiple_quantities else 2 if broken_column else 1
+        if len(fields) <= cols or not re.fullmatch(r"[\w.-]+", fields[0]):
+            break
+        try:
+            values = [0 if v in {"—", "–", "-"} else d1_tools.parse_vnd_int(v) for v in fields[-cols:]]
+        except ValueError:
+            break
+        # Printed quantities are safe for the single-quantity form. Handwritten/mixed
+        # columns are read from their source images or reviewed per file.
+        lines.append([order, fields[0], values[-2] if broken_column else values[-1],
+                      values[-1] if broken_column else 0])
+    return {"ref": ref_m[1] if ref_m else "", "vendor": vendor_m[1] if vendor_m else "",
+            "tax": vendor_m[2] if vendor_m else "", "final": is_final and not final_ambiguous,
+            "lines": lines, "ambiguous": final_ambiguous or (broken_column and not multiple_quantities
+                                                           and "thuc nhan" not in flat)}
 
 
 def _read_single_order(client: d1_tools.ErpClient, skin: str, code: str) -> dict | None:
@@ -767,6 +784,33 @@ def fetch_purchase_orders(
     return orders
 
 
+def _count_image_table_rows(path: Path) -> int | None:
+    """Count body rows in a single ruled table when a complete regular grid is visible."""
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(path) as source:
+        image = source.convert("L")
+        image.thumbnail((1200, 1200))
+        pixels = np.asarray(image)
+    height, width = pixels.shape
+    columns = np.arange(width // 7, width - width // 7, 3)
+    rows = np.arange(height // 7, height * 6 // 7)
+    candidates = set()
+    for slope in np.arange(-0.055, 0.056, 0.0025):
+        y = rows[:, None] + np.rint(slope * (columns - width // 2)).astype(int)
+        dark = (pixels[y, columns] < 160).mean(axis=1)
+        rules = rows[dark > 0.69]
+        bands = np.split(rules, np.where(np.diff(rules) > 1)[0] + 1)
+        if len(bands) < 4 or any(not 0 < len(band) <= 6 for band in bands):
+            continue
+        spacing = np.diff([band.mean() for band in bands])
+        step = np.median(spacing)
+        if step >= 12 and np.all((spacing >= step * 0.72) & (spacing <= step * 1.35)):
+            candidates.add(len(bands) - 2)  # top rule and one header band
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def discover_web_task(
     family: str,
     base_url: str,
@@ -804,7 +848,7 @@ def discover_web_task(
     instruction = d1_tools._original_instruction() or instruction
     keys = d1_tools.answer_keys(family, instruction)
     inline = _approved_table(instruction) if family == "d1.cap-nhat-gia-hang-loat" else []
-    request = dict(family=family, base_url=base_url, warehouse=warehouse, cutoff_date=cutoff_date,
+    request = dict(family=family, instruction=instruction, base_url=base_url, warehouse=warehouse, cutoff_date=cutoff_date,
                    count_ref=count_ref, order_codes=sorted(order_codes or []), files_dir=str(files_root),
                    work_dir=str(work), answer_keys=keys, inline=inline, cookie_file=str(cookie_file))
     if not refresh and Path(snapshot_path).is_file():
@@ -832,6 +876,7 @@ def discover_web_task(
         "files_dir": str(files_root),
         "files_before_hashes": files_before,
         "policy_path": policy_path,
+        "instruction": instruction,
         "policy_page_count": len(policy_pages),
         "policy_char_count": len(policy_raw),
         "policy_digest": policy_raw,
@@ -932,14 +977,17 @@ def discover_web_task(
             bb_dir = files_root / "bien_ban_kiem_ke"
             pdf_bbs = sorted(bb_dir.glob("*.pdf")) if bb_dir.is_dir() else []
             png_bbs = sorted(p for p in bb_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")) if bb_dir.is_dir() else []
+            if pdf_bbs and png_bbs:
+                raise ValueError("Both PDF and PNG stocktake files found. Identify the authoritative set.")
             if pdf_bbs:
                 bb_text = "\n".join(d1_tools.read_pdf_text(p, layout=False)["text"] for p in pdf_bbs)
                 parsed = parse_stocktake_pdf(bb_text, stock)
                 snapshot["stocktake_pdf_rows"] = parsed["rows"]
                 snapshot["stocktake_pdf_text"] = bb_text
+                snapshot["stocktake_row_count"] = parsed["expected_count"]
                 snapshot["review"] = parsed["review"]
                 summary["document_mode"] = "pdf_stocktake"
-                summary["parsed_docs"] = {"row_count": len(parsed["rows"]), "review": parsed["review"]}
+                summary["parsed_docs"] = {"row_count": parsed["expected_count"], "review": parsed["review"]}
             elif png_bbs:
                 views = d1_tools.prepare_document_views(png_bbs, work / "stocktake_crops", preset="stocktake", scale=1.5)
                 crop_paths = [meta["path"] for v in views for meta in v["crops"].values()]
@@ -947,6 +995,9 @@ def discover_web_task(
                 summary["image_paths"] = crop_paths
                 summary["crop_paths"] = crop_paths
                 snapshot["image_paths"] = crop_paths
+                snapshot["stocktake_sources"] = [p.name for p in png_bbs]
+                snapshot["stocktake_image_counts"] = {p.name: _count_image_table_rows(p) for p in png_bbs}
+                summary["sources"] = snapshot["stocktake_image_counts"]
 
         elif family == "d1.nhap-kho-theo-giao-hang":
             dn_dir = files_root / "phieu_giao"
@@ -954,29 +1005,39 @@ def discover_web_task(
             png_dns = sorted(p for p in dn_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")) if dn_dir.is_dir() else []
             parsed_notes: list[dict] = []
             discovered_orders: set[str] = set(order_codes or [])
+            sources = {}
             if pdf_dns:
                 for p in pdf_dns:
                     dn_text = d1_tools.read_pdf_text(p, layout=False)["text"]
                     parsed = _parse_delivery_pdf(dn_text)
                     numbered = [int(n) for n in re.findall(r"(?m)^[ \t]*(\d+)[ \t]+", dn_text)]
-                    if not parsed["lines"] or numbered != list(range(1, len(parsed["lines"]) + 1)):
-                        snapshot.setdefault("review", []).append(f"Check delivery rows in {p} and supply corrected raw_notes")
+                    sources[p.name] = {"row_count": len(numbered) if numbered == list(range(1, len(numbered) + 1)) else 0,
+                                       "ref": parsed["ref"]}
+                    parsed["source"] = p.name
+                    if (parsed["ambiguous"] or not parsed["lines"] or numbered != list(range(1, len(parsed["lines"]) + 1))
+                            or not parsed["ref"] or not parsed["vendor"] or not parsed["tax"]):
+                        snapshot.setdefault("review", []).append(p.name)
                     parsed_notes.append(parsed)
                     for m in _ORDER_CODE_RE.findall(dn_text.upper()):
                         discovered_orders.add(m)
                 snapshot["delivery_pdf_notes"] = parsed_notes
                 summary["document_mode"] = "pdf_delivery"
-                summary["parsed_docs"] = {"note_count": len(parsed_notes), "notes": parsed_notes}
-            elif png_dns:
+                summary["parsed_docs"] = {"note_count": len(parsed_notes)}
+            if png_dns:
                 sheets = d1_tools.build_image_zoom_sheets(png_dns, work / "delivery_zoom", prefix="dn", items_per_sheet=1, cols=1)
                 views = d1_tools.prepare_document_views(png_dns, work / "delivery_crops", preset="delivery_note", scale=1.5)
+                for path, sheet, view in zip(png_dns, sheets, views):
+                    sources[path.name] = {"image": sheet["sheet_path"], "row_count": _count_image_table_rows(path),
+                                          "crops": {k: v["path"] for k, v in view["crops"].items()}}
                 img_paths = [s["sheet_path"] for s in sheets]
                 crop_paths = [meta["path"] for v in views for meta in v["crops"].values()]
-                summary["document_mode"] = "png_delivery"
+                summary["document_mode"] = "png_delivery" if not pdf_dns else "mixed_delivery"
                 summary["image_paths"] = img_paths
                 summary["crop_paths"] = crop_paths
                 snapshot["image_paths"] = img_paths
                 snapshot["crop_paths"] = crop_paths
+            snapshot["delivery_sources"] = sources
+            summary["sources"] = {name: info["row_count"] for name, info in sources.items()}
 
             orders: dict[str, dict | None] = {}
             for code in sorted(discovered_orders):
@@ -995,7 +1056,7 @@ def discover_web_task(
         summary["parsed_docs"]["review"] = snapshot["review"]
     if "inventory" in snapshot:
         schema["inventory"] = "dict[sku -> {quantity,category,unit_cost,sku}]"
-    needs_orders = summary["document_mode"] == "png_delivery"
+    needs_orders = summary["document_mode"] in ("png_delivery", "mixed_delivery")
     summary.update(answer_keys=keys, schema=schema,
                    completeness={"web": not needs_orders, "policy": bool(policy_raw),
                                  "documents": bool(snapshot.get("stocktake_pdf_rows") or
@@ -1020,6 +1081,8 @@ def format_discovery_summary(info: dict, *, max_chars: int = 2960) -> str:
             f"SNAPSHOT: {info['snapshot_path']} | WEB_COMPLETE={info['completeness']['web']} {info['counts']}",
             f"DOC_MODE: {info['document_mode']} | DOC_READY={info['completeness']['documents']}",
         ]
+    if info.get("sources"):
+        header_lines.append(f"SOURCES: {info['sources']}")
     if info.get("image_paths"):
         header_lines.append(f"VIEW_IMAGES: {json.dumps(info['image_paths'], ensure_ascii=False)}")
     if info.get("parsed_docs") is not None:
@@ -1366,6 +1429,145 @@ def resolve_price_updates(
     }
 
 
+def _resolution_error(*errors: str) -> dict:
+    return {"ok": False, "plan_path": None, "errors": list(errors)}
+
+
+def _document_count(instruction: str, item: str) -> int | None:
+    text = d1_tools._norm_key(instruction.split("```")[0])
+    matches = {int(n) for n in re.findall(rf"\b(\d+)\s+(?:{item})\b", text)}
+    if len(matches) > 1:
+        raise ValueError(f"Conflicting count in instruction: {sorted(matches)}")
+    return next(iter(matches), None)
+
+
+def _count_from_evidence(*counts: int | None) -> int | None:
+    present = [n for n in counts if n is not None]
+    if any(type(n) is not int or not 0 < n <= 10000 for n in present) or len(set(present)) > 1:
+        raise ValueError(f"Conflicting or invalid document counts: {present}")
+    return present[0] if present else None
+
+
+def _parse_loss_rates(policy: str, categories: set[str]) -> dict[str, Decimal]:
+    """Read only category-specific percentages whose label and value are unambiguous."""
+    lines = [d1_tools._norm_key(line) for line in policy.splitlines()]
+    rates = {}
+    for category in categories - {""}:
+        found = set()
+        for i, line in enumerate(lines):
+            if not re.search(rf"(?<!\w){re.escape(category)}(?!\w)", line):
+                continue
+            values = re.findall(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*%", line)
+            if not values and i + 1 < len(lines):
+                values = re.findall(r"^(\d+(?:[.,]\d+)?)\s*%\.?$", lines[i + 1])
+            if len(values) == 1 and sum(
+                bool(re.search(rf"(?<!\w){re.escape(other)}(?!\w)", line))
+                for other in categories - {""}
+            ) == 1:
+                found.add(Decimal(values[0].replace(",", ".")))
+        if len(found) == 1:
+            rates[category] = found.pop()
+    return rates
+
+
+def _closed_rate_table(policy: str) -> bool:
+    match = re.search(r"(?ms)^nhom hang dinh muc hao hut\s*\n(.*?)^muc hao hut cho phep",
+                      "\n".join(d1_tools._norm_key(line) for line in policy.splitlines()))
+    return bool(match and match[1].splitlines() and all(
+        re.fullmatch(r".+?\s+\d+(?:[.,]\d+)?\s*%", line) for line in match[1].splitlines()
+    ) and "nhom khong co dinh muc" in d1_tools._norm_key(policy))
+
+
+def _stocktake_count(snap: dict, params: dict, rows: list | None) -> int | None:
+    count = _document_count(snap.get("instruction", ""), r"dong (?:hang|du lieu|kiem ke)")
+    sources = snap.get("stocktake_sources", [])
+    image_count = None
+    if sources:
+        # Read page boundaries from each original image separately from the row transcription.
+        ranges = params.get("page_ranges")
+        counts = snap.get("stocktake_image_counts", {})
+        if ranges is None and all(counts.get(source) for source in sources):
+            ranges = {}
+            first = 1
+            for source in sources:
+                ranges[source] = [first, first + counts[source] - 1]
+                first += counts[source]
+        if not isinstance(ranges, dict) or set(ranges) != set(sources):
+            raise ValueError(f"Supply page_ranges {{source: [first_STT, last_STT]}} for {sources}")
+        next_stt = 1
+        for source in sources:
+            span = ranges[source]
+            if (not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
+                    or span[0] != next_stt or not span[0] <= span[1] <= 10000):
+                raise ValueError(f"Missing or overlapping STT span for {source}")
+            _count_from_evidence(counts.get(source), span[1] - span[0] + 1)
+            next_stt = span[1] + 1
+        image_count = next_stt - 1
+        by_source = defaultdict(list)
+        for row in rows or []:
+            if isinstance(row, dict):
+                by_source[row.get("source")].append(row)
+            else:
+                raise ValueError("PNG rows must include the source filename")
+        if set(by_source) != set(sources):
+            raise ValueError(f"PNG row source coverage mismatch: {list(by_source)}")
+        for source, (first, last) in ranges.items():
+            numbers = [d1_tools.parse_vnd_int(row.get("stt")) for row in by_source[source]]
+            if numbers != list(range(first, last + 1)):
+                raise ValueError(f"Check missing, duplicate or misplaced STT in {source}: expected {first}..{last}")
+    return _count_from_evidence(count, image_count, snap.get("stocktake_row_count"), params.get("expected_count"))
+
+
+def _delivery_policy(text: str, params: dict) -> dict:
+    """Prefer explicit codes/conditions in the source. Leave unclear conditions for review."""
+    flat = d1_tools._norm_key(text)
+    codes = set(re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text))
+    supplier = params.get("check_supplier_mismatch")
+    mismatch_code = params.get("supplier_mismatch_code")
+    if "SAI_NCC" in codes:
+        if supplier is False or mismatch_code not in (None, "SAI_NCC"):
+            raise ValueError("SAI_NCC parameters conflict with the policy PDF")
+        supplier, mismatch_code = True, "SAI_NCC"
+    else:
+        rejection_section = re.search(r"\bkiem tra phieu giao\.(.+?)(?=\b\d+\. kho nhap\b)", flat)
+        has_supplier_criterion = re.search(r"\b(?:nha cung cap|ben giao|ma so thue|mst)\b",
+                                          rejection_section[1] if rejection_section else flat)
+        if rejection_section and not has_supplier_criterion:
+            if supplier is True:
+                raise ValueError("Supplier rejection was requested but no supplier rule was found in the policy PDF")
+            supplier = False
+    # The affirmative clause can include a later reminder not to close other orders.
+    no_close = bool(re.search(r"thu kho khong dong (?:hay sua )?don mua", flat))
+    close = params.get("allow_close_order")
+    if close is True and no_close:
+        raise ValueError("allow_close_order conflicts with the policy PDF")
+    if no_close:
+        close = False
+    for name, value in (("check_supplier_mismatch", supplier), ("allow_close_order", close)):
+        if value is not None and type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+    close_clause = re.search(r"(?:dong don(?: mua)?.{0,130}(?:lan cuoi|khong giao tiep)|(?:lan cuoi|khong giao tiep).{0,130}dong don)", flat)
+    if close_clause and not no_close and not re.search(r"(?:khong|khong duoc) dong don", flat):
+        if close is False:
+            raise ValueError("allow_close_order conflicts with the final-delivery clause")
+        close = True
+    statuses = params.get("invalid_order_statuses")
+    if statuses is None:
+        statuses = [label for label in ("Đã hủy", "Đã đóng") if d1_tools._norm_key(label) in flat]
+    discrepancy = params.get("discrepancy_codes")
+    detected = codes & {"GIAO_THUA", "GIAO_THIEU"}
+    if re.search(r"(?m)^\s*HONG\s*:", text):
+        detected.add("HONG")
+    if discrepancy is None:
+        discrepancy = detected
+    elif not detected.issubset(discrepancy):
+        raise ValueError("discrepancy_codes omit codes from the policy PDF")
+    return dict(supplier=supplier, mismatch_code=mismatch_code, close=close,
+                invalid_code=("DON_MUA_KHONG_HOP_LE" if "DON_MUA_KHONG_HOP_LE" in codes
+                              else params.get("invalid_order_code")),
+                statuses={d1_tools._norm_key(status) for status in statuses}, discrepancy=set(discrepancy))
+
+
 def resolve_stocktake(
     snapshot_or_path: dict | str | Path,
     count_rows: list | None,
@@ -1385,9 +1587,12 @@ def resolve_stocktake(
     for key, value in (("warehouse", warehouse), ("count_ref", count_ref), ("cutoff_date", cutoff)):
         if snap.get(key) and snap[key] != value:
             raise ValueError(f"policy_params.{key} conflicts with snapshot. Use discovery value {snap[key]!r}.")
+    pdf_rows = snap.get("stocktake_pdf_rows", [])
+    review = snap.get("review", [])
+    if count_rows is not None and pdf_rows:
+        return _resolution_error("Use parsed PDF rows and supply only disputed STTs in review_rows")
     if count_rows is None:
-        count_rows = snap.get("stocktake_pdf_rows", [])
-        review = snap.get("review", [])
+        count_rows = pdf_rows
         if review:
             corrections = policy_params.get("review_rows", [])
             if (not isinstance(corrections, list)
@@ -1398,7 +1603,11 @@ def resolve_stocktake(
             count_rows = sorted(count_rows + corrections)
         if not count_rows:
             raise ValueError("count_rows required for PNG. Read VIEW_IMAGES and supply [stt,sku,qty,note] rows.")
-    cleaned = d1_tools.clean_count_rows(count_rows, expected_count=policy_params.get("expected_count"))
+    try:
+        expected_count = _stocktake_count(snap, policy_params, count_rows)
+    except ValueError as exc:
+        return _resolution_error(str(exc))
+    cleaned = d1_tools.clean_count_rows(count_rows, expected_count=expected_count)
     if not cleaned["valid"]:
         return {
             "ok": False,
@@ -1411,11 +1620,23 @@ def resolve_stocktake(
     rates_raw = policy_params.get("loss_rates") or {}
     if not isinstance(rates_raw, dict):
         raise ValueError("policy_params.loss_rates must map category to percent, e.g. {'Group': '0.5'}")
-    rates = {d1_tools._norm_key(k): Decimal(str(v).replace(",", ".")) for k, v in rates_raw.items()}
+    rates = _parse_loss_rates(snap.get("policy_digest", ""), {d1_tools._norm_key(x["category"]) for x in stock.values()})
+    try:
+        for label, value in rates_raw.items():
+            key = d1_tools._norm_key(label)
+            rate = Decimal(str(value).replace(",", "."))
+            if not key or not rate.is_finite() or not 0 <= rate <= 100:
+                raise ValueError(f"Invalid loss rate for {label}: {value}")
+            if key in rates and rates[key] != rate:
+                raise ValueError(f"Conflicting loss rate for {label}: policy says {rates[key]}%")
+            rates[key] = rate
+    except (InvalidOperation, ValueError) as exc:
+        return _resolution_error(str(exc))
+    closed_table = _closed_rate_table(snap.get("policy_digest", ""))
     within_code = str(policy_params.get("within_limit_code") or "TRONG_DINH_MUC")
     pending_code = str(policy_params.get("pending_review_code") or "CHO_XU_LY")
-    extended = ("loai_khoi_bien_ban" in snap["answer_keys"] if snap.get("answer_keys")
-                else bool(policy_params.get("extended_schema", False)))
+    keys = snap.get("answer_keys") or d1_tools.answer_keys("d1.dieu-chinh-ton-kho", snap.get("instruction", ""))
+    extended = "loai_khoi_bien_ban" in keys if keys else bool(policy_params.get("extended_schema", False))
     invalid_codes = policy_params.get("invalid_row_codes") or {}
     not_in_wh_code = str(invalid_codes.get("not_in_warehouse") or "KHONG_THUOC_KHO")
     consign_code = str(invalid_codes.get("consignment") or "HANG_GIU_HO")
@@ -1449,9 +1670,14 @@ def resolve_stocktake(
         book = current - int(movements.get(sku, 0)) - int(prior.get(sku, 0))
         delta = counted - book
         if delta != 0:
-            rate = rates.get(d1_tools._norm_key(info["category"]), Decimal(0))
-            allowed = int((Decimal(book) * rate / Decimal(100)).to_integral_value(rounding=ROUND_FLOOR)) if book > 0 else 0
-            kind = within_code if (delta < 0 and (-delta) <= allowed) else pending_code
+            rate = rates.get(d1_tools._norm_key(info["category"]))
+            if delta < 0 and book > 0 and rate is None and not closed_table:
+                errors.append(f"Missing loss rate for {info['category']} (SKU {sku}); supply explicit 0 if the policy says 0%")
+                continue
+            allowed = 0
+            if delta < 0 and book > 0 and rate is not None:
+                allowed = int((Decimal(book) * rate / Decimal(100)).to_integral_value(rounding=ROUND_FLOOR))
+            kind = within_code if delta < 0 and -delta <= allowed else pending_code
             adjustments.append({"ma_hang": sku, "so_luong": delta, "phan_loai": kind})
             target_deltas[sku] = delta
             total_value += delta * int(info.get("unit_cost") or 0)
@@ -1477,7 +1703,7 @@ def resolve_stocktake(
         "warehouse": warehouse,
         "count_ref": count_ref,
         "cutoff_date": cutoff,
-        "answer_keys": snap.get("answer_keys", []),
+        "answer_keys": keys,
         "files_before_hashes": snap.get("files_before_hashes", {}),
         "before_inventory": stock,
         "prior_adjustments": prior,
@@ -1485,6 +1711,7 @@ def resolve_stocktake(
         "expected_inventory": expected_inventory,
         "answer": answer,
     }
+    errors.extend(d1_tools.validate_d1_answer(plan["family"], answer, instruction=snap.get("instruction", ""))["errors"])
     ok = not errors
     if ok:
         d1_tools.write_json_checked(plan_path, plan)
@@ -1525,36 +1752,70 @@ def resolve_delivery_notes(
     base_url: str = snap["base_url"]
     orders_cache: dict[str, dict | None] = deepcopy(snap.get("orders") or {})
 
+    sources = snap.get("delivery_sources", {})
+    try:
+        count = _count_from_evidence(
+            snap.get("counts", {}).get("delivery_files"),
+            _document_count(snap.get("instruction", ""), r"phieu giao hang"),
+            len(sources) if sources else None,
+            policy_params.get("expected_count"),
+        )
+        policy = _delivery_policy(snap.get("policy_digest", ""), policy_params)
+    except ValueError as exc:
+        return _resolution_error(str(exc))
+
+    disputed = set(snap.get("review", []))
+    trusted = [n for n in snap.get("delivery_pdf_notes", []) if n.get("source") not in disputed]
     if raw_notes is None:
-        if snap.get("review"):
-            raise ValueError(snap["review"])
-        raw_notes = snap.get("delivery_pdf_notes", [])
-        if not raw_notes:
-            raise ValueError("raw_notes missing. Supply PNG notes with ref/vendor/tax/final/lines.")
-    normalized = d1_tools.normalize_delivery_notes(raw_notes, expected_count=policy_params.get("expected_count"))
+        if disputed:
+            return _resolution_error(f"Review only delivery files {sorted(disputed)}")
+        normalized = d1_tools.normalize_delivery_notes(trusted, strict=bool(sources))
+    else:
+        normalized = d1_tools.normalize_delivery_notes(raw_notes, strict=bool(sources))
+        if normalized["valid"] and sources and trusted:
+            normalized = d1_tools.normalize_delivery_notes(trusted + normalized["notes"], strict=True)
     if not normalized["valid"]:
-        return {
-            "ok": False,
-            "plan_path": None,
-            "warnings": normalized["warnings"],
-            "errors": normalized["errors"],
-        }
+        return _resolution_error(*normalized["errors"])
 
     notes = normalized["notes"]
+    if count is not None and len(notes) != count:
+        return _resolution_error(f"Delivery file count mismatch: got {len(notes)}, expected {count}")
+    if sources:
+        by_source = Counter(note.get("source") for note in notes)
+        if by_source != Counter(sources.keys()):
+            return _resolution_error(f"Each delivery file needs exactly one note. Expected {list(sources)}, got {list(by_source)}")
+        row_counts = policy_params.get("source_row_counts", {})
+        for note in notes:
+            name = note["source"]
+            file_data = sources[name]
+            if file_data.get("ref") and name not in disputed and note["ref"] != file_data["ref"]:
+                return _resolution_error(f"{name}: reference conflicts with the PDF")
+            try:
+                expected = _count_from_evidence(file_data.get("row_count") or None, row_counts.get(name))
+            except ValueError as exc:
+                return _resolution_error(f"{name}: {exc}")
+            if expected is None or len(note["lines"]) != expected:
+                return _resolution_error(f"{name}: check table STT and source_row_counts (got {len(note['lines'])} rows, expected {expected})")
+        # Preserve file order for cumulative receipts. Use an explicit read order only when
+        # the documents unambiguously establish a different order.
+        sequence = policy_params.get("source_order", list(sources))
+        if not isinstance(sequence, list) or Counter(sequence) != Counter(sources.keys()):
+            return _resolution_error("source_order must list every delivery source exactly once")
+        positions = {source: pos for pos, source in enumerate(sequence)}
+        notes.sort(key=lambda note: positions[note["source"]])
+
     needed_orders = sorted({line["order"] for note in notes for line in note["lines"]})
     missing_orders = [c for c in needed_orders if c not in orders_cache]
     if missing_orders:
-        fetched = fetch_purchase_orders(base_url, missing_orders, cookie_file=cookie_file, skin=skin)
+        if not isinstance(snapshot_or_path, dict):
+            fetched = fetch_purchase_orders(base_url, missing_orders, cookie_file=cookie_file, skin=skin,
+                                            snapshot_path=snapshot_or_path)
+        else:
+            fetched = fetch_purchase_orders(base_url, missing_orders, cookie_file=cookie_file, skin=skin)
         orders_cache.update(fetched)
 
-    invalid_code = str(policy_params.get("invalid_order_code") or "DON_MUA_KHONG_HOP_LE")
-    invalid_statuses = set(policy_params.get("invalid_order_statuses") or ["Đã hủy", "Đã đóng"])
-    check_supplier = bool(policy_params.get("check_supplier_mismatch", True))
-    mismatch_code = str(policy_params.get("supplier_mismatch_code") or "SAI_NCC")
-    allowed_disc = set(policy_params.get("discrepancy_codes") or ["HONG", "GIAO_THUA", "GIAO_THIEU"])
-    allow_close = bool(policy_params.get("allow_close_order", True))
-    include_total = ("tong_gia_tri_nhap" in snap["answer_keys"] if snap.get("answer_keys")
-                     else bool(policy_params.get("include_total_value", False)))
+    keys = snap.get("answer_keys") or d1_tools.answer_keys("d1.nhap-kho-theo-giao-hang", snap.get("instruction", ""))
+    include_total = "tong_gia_tri_nhap" in keys if keys else bool(policy_params.get("include_total_value", False))
 
     working_orders = deepcopy(orders_cache)
     errors: list[str] = []
@@ -1572,13 +1833,26 @@ def resolve_delivery_notes(
             groups[line["order"]][line["sku"]] = (int(line["actual"]), int(line["broken"]))
 
         reason = None
-        if any((not working_orders.get(c)) or (working_orders[c]["status"] in invalid_statuses) for c in groups):
-            reason = invalid_code
-        elif check_supplier and any(
-            (working_orders[c]["vendor"], working_orders[c]["tax"]) != (note["vendor"], note["tax"])
-            for c in groups
-        ):
-            reason = mismatch_code
+        existing = [working_orders[c] for c in groups if working_orders.get(c)]
+        statuses = {d1_tools._norm_key(order["status"]) for order in existing}
+        if len(existing) != len(groups) or statuses & policy["statuses"]:
+            reason = policy["invalid_code"]
+            if not reason:
+                errors.append(f"{ref}: supply policy invalid_order_code")
+                continue
+        elif statuses & {"da huy", "da dong"}:
+            errors.append(f"{ref}: review policy invalid_order_statuses for {sorted(statuses)}")
+            continue
+        elif any((" ".join(order["vendor"].casefold().split()), order["tax"]) !=
+                 (" ".join(note["vendor"].casefold().split()), note["tax"]) for order in existing):
+            if policy["supplier"] is None:
+                errors.append(f"{ref}: supplier/MST differs; check the header and supply check_supplier_mismatch from policy")
+                continue
+            if policy["supplier"]:
+                reason = policy["mismatch_code"]
+                if not reason:
+                    errors.append(f"{ref}: supply policy supplier_mismatch_code")
+                    continue
 
         if reason is not None:
             rejected.append({"phieu_giao": ref, "ma_ly_do": reason})
@@ -1600,8 +1874,8 @@ def resolve_delivery_notes(
                 received = int(line_info["received"])
                 unit_price = int(line_info["unit_price"])
                 remaining = ordered - received
-                if remaining < 0:
-                    errors.append(f"Negative remaining balance on {code}/{sku}")
+                if min(remaining, unit_price, received) < 0:
+                    errors.append(f"Invalid order balance or price on {code}/{sku}")
                     continue
                 good = actual - broken
                 qty = min(good, remaining)
@@ -1611,15 +1885,14 @@ def resolve_delivery_notes(
                     line_info["received"] = received + qty
                 for kind, cnt in (("HONG", broken), ("GIAO_THUA", good - qty), ("GIAO_THIEU", remaining - qty)):
                     if cnt > 0:
-                        if kind not in allowed_disc:
+                        if kind not in policy["discrepancy"]:
                             errors.append(f"Discrepancy {kind} occurred on {ref}/{sku} but not in policy discrepancy_codes")
                             continue
                         discrepancies.append({"phieu_giao": ref, "ma_hang": sku, "loai": kind, "so_luong": cnt})
-            close = bool(
-                allow_close
-                and note["final"]
-                and any(int(ln["ordered"]) > int(ln["received"]) for ln in order["lines"].values())
-            )
+            has_balance = any(int(ln["ordered"]) > int(ln["received"]) for ln in order["lines"].values())
+            if note["final"] and has_balance and policy["close"] is None:
+                errors.append(f"{ref}/{code}: review the policy for allow_close_order")
+            close = bool(note["final"] and has_balance and policy["close"])
             if close:
                 order["status"] = "Đã đóng"
             operations.append(
@@ -1642,11 +1915,13 @@ def resolve_delivery_notes(
         "family": "d1.nhap-kho-theo-giao-hang",
         "skin": skin,
         "base_url": base_url,
-        "answer_keys": snap.get("answer_keys", []),
+        "answer_keys": keys,
         "files_before_hashes": snap.get("files_before_hashes", {}),
         "operations": operations,
+        "document_refs": [note["ref"] for note in notes],
         "answer": answer,
     }
+    errors.extend(d1_tools.validate_d1_answer(plan["family"], answer, instruction=snap.get("instruction", ""))["errors"])
     ok = not errors
     if ok:
         d1_tools.write_json_checked(plan_path, plan)
@@ -1844,6 +2119,9 @@ def _commit_delivery_notes(client: d1_tools.ErpClient, plan: dict, *, verify_onl
         order = _read_single_order(client, skin, code)
         if not order or order["warehouse"] != ops[0]["warehouse"]:
             raise RuntimeError(f"Order or receiving warehouse changed on {code}")
+        if any(order["lines"].get(sku, {}).get("unit_price") != price
+               for op in ops for sku, price in op["unit_prices"].items()):
+            raise RuntimeError(f"Purchase order unit price changed on {code}")
         # Only a prefix of the original receipt sequence may already have succeeded.
         expected = ops[0]["before"]
         missing = False
@@ -1867,6 +2145,8 @@ def _commit_delivery_notes(client: d1_tools.ErpClient, plan: dict, *, verify_onl
         writes += 1
         order = _read_single_order(client, skin, op["code"])
         if (not order or _received(order) != _after_receipt(op)
+                or any(order["lines"].get(sku, {}).get("unit_price") != price
+                       for sku, price in op["unit_prices"].items())
                 or (op["quantities"] and order["receipts"].count(op["ref"]) != 1)
                 or (close and order["status"] != "Đã đóng")):
             raise RuntimeError(f"Post-write verification failed on {op['code']}/{op['ref']}")
@@ -1913,6 +2193,8 @@ def _check_plan(plan: dict) -> None:
             code, ref = op["code"], op["ref"]
             prev = last.get(code)
             if (not code or not ref or not op["warehouse"] or ref in rejected or (code, ref) in seen
+                    or set(op["unit_prices"]) != set(op["quantities"])
+                    or any(type(v) is not int or v < 0 for v in op["unit_prices"].values())
                     or type(op["close"]) is not bool
                     or (prev and (prev["close"] or prev["warehouse"] != op["warehouse"]
                                   or _after_receipt(prev) != op["before"]))
@@ -1923,6 +2205,13 @@ def _check_plan(plan: dict) -> None:
             last[code] = op
             if "tong_gia_tri_nhap" in answer:
                 total += sum(v * op["unit_prices"][k] for k, v in op["quantities"].items())
+        refs = {ref for _, ref in seen}
+        docs = plan.get("document_refs")
+        discrepancy_refs = {row["phieu_giao"] for row in answer["chenh_lech"]}
+        if docs is not None and (len(docs) != len(set(docs)) or set(docs) != refs | rejected):
+            raise ValueError("Receipt and rejection plans must cover all delivery notes")
+        if not discrepancy_refs <= refs:
+            raise ValueError("Discrepancies must belong to planned receipts")
         if total != answer.get("tong_gia_tri_nhap", 0):
             raise ValueError("Recalculate tong_gia_tri_nhap from accepted quantities")
     else:

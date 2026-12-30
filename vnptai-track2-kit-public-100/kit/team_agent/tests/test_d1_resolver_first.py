@@ -1,5 +1,7 @@
 """Offline checks for D1 contracts, parsed inputs and safe ERP retries."""
 import base64
+import json
+import re
 from copy import deepcopy
 import os
 from pathlib import Path
@@ -26,11 +28,11 @@ class ResolverFirstTests(unittest.TestCase):
         self.files.mkdir()
         self.stock = {"S-01": dict(sku="S-01", quantity=55, category="Rời", unit_cost=129)}
         self.snap = dict(inventory=self.stock, count_ref="BB-5", warehouse="WH", cutoff_date="2026-09-01",
-                         skin="/", base_url="http://shop/", answer_keys=t.answer_keys(STOCK, FULL))
+                         skin="/", base_url="http://shop/", policy_digest="Rời 0%", answer_keys=t.answer_keys(STOCK, FULL))
 
     def test_all_public_instruction_contracts(self):
         paths = sorted((Path(__file__).resolve().parents[2] / "tasks/public").glob("d1.*/instruction.md"))
-        self.assertTrue(paths)
+        self.assertEqual(len(paths), 17)
         for path in paths:
             text = path.read_text()
             family = path.parent.name.rsplit(".", 1)[0]
@@ -42,6 +44,29 @@ class ResolverFirstTests(unittest.TestCase):
                 self.assertEqual(len(keys), 3 if '"loai_khoi_bien_ban"' in text else 1)
             if family == DELIVERY:
                 self.assertEqual(len(keys), 3 if '"tong_gia_tri_nhap"' in text else 2)
+            block = re.findall(r"```json\s*(.*?)```", text, re.S)[-1]
+            example = json.loads(re.sub(r'"[^"\n]*"|<[^>]+>',
+                                         lambda m: m[0] if m[0][0] == '"' else "1", block))
+            if family == PRICE and example["da_doi_gia_ban"] and example["giu_gia_ban"]:
+                example["da_doi_gia_ban"][0] = "SP-1"
+                example["giu_gia_ban"][0]["ma_hang"] = "SP-2"
+            if family == DELIVERY and example["tu_choi"]:
+                example["tu_choi"][0]["phieu_giao"] = "OTHER-PG"
+            if family == "d1.duyet-phieu-chi-gui":
+                example = dict(da_duyet=["PC-1"], tu_choi={"PC-2": "X"}, tong_tien_duyet=150)
+            self.assertEqual(set(example), set(keys), path)
+            self.assertTrue(t.validate_d1_answer(family, example, instruction=text)["valid"], path)
+            invalid = deepcopy(example)
+            for key, value in invalid.items():
+                if isinstance(value, int):
+                    invalid[key] = True
+                elif isinstance(value, list) and value and isinstance(value[0], dict):
+                    value[0]["bad_extra_field"] = 123
+                elif isinstance(value, list):
+                    invalid[key] = [True]
+                else:
+                    invalid[key] = []
+            self.assertFalse(t.validate_d1_answer(family, invalid, instruction=text)["valid"], path)
 
     def test_original_schema_wins_over_truncated_summary(self):
         data = dict(dieu_chinh=[], loai_khoi_bien_ban=[], tong_gia_tri_chenh_lech=-9)
@@ -155,7 +180,7 @@ Trưởng ban kiểm kê"""
                     answer_keys=t.answer_keys(DELIVERY, "tong_gia_tri_nhap"))
         notes = [dict(ref=f"P-{n}", vendor="V", tax="01", final=False, lines=[["DMH-33", "X", n, 0]])
                  for n in (2, 4)]
-        dry = r.resolve_delivery_notes(snap, notes, {}, plan_path=self.plan)
+        dry = r.resolve_delivery_notes(snap, notes, {"discrepancy_codes": ["GIAO_THIEU"]}, plan_path=self.plan)
         self.assertEqual(dry["answer"]["tong_gia_tri_nhap"], 42)
         order.update(receipts=["P-2", "P-4"])
         order["lines"]["X"]["received"] = 6
@@ -164,6 +189,96 @@ Trưởng ban kiểm kê"""
             out = r.commit_and_verify_web_task(self.plan, files_dir=self.files, answer_path=self.output)
             self.assertEqual(out["verify"]["writes"], 0)
             post.assert_not_called()
+
+    def test_png_stocktake_checks_actual_grid_and_row_source(self):
+        from PIL import Image, ImageDraw
+
+        path = self.root / "stock.png"
+        image = Image.new("L", (520, 420), 255)
+        draw = ImageDraw.Draw(image)
+        for row in range(5):
+            draw.line((30, 95 + 40 * row, 490, 95 + 40 * row), fill=40, width=2)
+        image.save(path)
+        self.assertEqual(r._count_image_table_rows(path), 3)
+        self.snap.update(stocktake_sources=[path.name], stocktake_image_counts={path.name: 3})
+        rows = [dict(source=path.name, stt=n, sku="S-01", qty=15) for n in (1, 2, 3)]
+        self.assertTrue(r.resolve_stocktake(self.snap, rows, {}, plan_path=self.plan)["ok"])
+        self.assertFalse(r.resolve_stocktake(self.snap, rows[:-1], {"expected_count": 2}, plan_path=self.plan)["ok"])
+        rows[1]["source"] = "missing.png"
+        self.assertFalse(r.resolve_stocktake(self.snap, rows, {}, plan_path=self.plan)["ok"])
+        rows[1].update(source=path.name, stt=1)
+        self.assertFalse(r.resolve_stocktake(self.snap, rows, {}, plan_path=self.plan)["ok"])
+
+    def test_missing_loss_rate_and_explicit_zero(self):
+        row = [[1, "S-01", 54]]
+        self.snap["policy_digest"] = ""
+        bad = r.resolve_stocktake(self.snap, row, {}, plan_path=self.plan)
+        self.assertFalse(bad["ok"])
+        self.assertIn("Missing loss rate", bad["errors"][0])
+        self.assertFalse(self.plan.exists())
+        zero = r.resolve_stocktake(self.snap, row, {"loss_rates": {"Rời": 0}}, plan_path=self.plan)
+        self.assertEqual(zero["answer"]["dieu_chinh"][0]["phan_loai"], "CHO_XU_LY")
+        self.snap["policy_digest"] = "Nhóm hàng Định mức hao hụt\nRời 2%\nMức hao hụt cho phép"
+        auto = r.resolve_stocktake(self.snap, row, {}, plan_path=self.plan)
+        self.assertEqual(auto["answer"]["dieu_chinh"][0]["phan_loai"], "TRONG_DINH_MUC")
+        self.assertFalse(r.resolve_stocktake(self.snap, row, {"loss_rates": {"Rời": 0}}, plan_path=self.plan)["ok"])
+
+    def test_delivery_checks_snapshot_instruction_sources_and_policy_before_writes(self):
+        policy = ("2. Kiểm tra phiếu giao. Đơn mua đã hủy hoặc đã đóng: DON_MUA_KHONG_HOP_LE.\n"
+                  "3. Kho nhập.\nGIAO_THIEU: Thiếu.\nHONG: Hỏng.\n"
+                  "Đóng đơn mua nếu giao lần cuối và còn thiếu.")
+        order = dict(vendor="NCC ERP", tax="01230", warehouse="W", status="Chờ giao", receipts=[],
+                     lines={"X": dict(ordered=12, received=0, unit_price=10)})
+        sources = {name: {"row_count": 1} for name in ("1.png", "2.png", "3.png")}
+        snap = dict(skin="/", base_url="http://shop/", orders={"DMH-1": order}, counts={"delivery_files": 3},
+                    delivery_sources=sources, instruction="Công ty nhận 3 phiếu giao hàng. tong_gia_tri_nhap",
+                    policy_digest=policy)
+        notes = [dict(source=name, ref=f"PG-{n}", vendor="NCC ảnh", tax="01231", final=n == 3,
+                      lines=[["DMH-1", "X", 3, 1]]) for n, name in enumerate(sources, 1)]
+        resolve = lambda data, params=None: r.resolve_delivery_notes(snap, data, params or {}, plan_path=self.plan)
+        wrong_file = deepcopy(notes)
+        wrong_file[2]["source"] = "2.png"
+        duplicate = deepcopy(notes)
+        duplicate[2]["ref"] = notes[0]["ref"].lower()
+        bad_damage = deepcopy(notes)
+        bad_damage[0]["lines"][0][3] = 4
+        with patch.object(r, "fetch_purchase_orders") as fetch:
+            for data in (notes[:1], wrong_file, duplicate, bad_damage):
+                self.assertFalse(resolve(data)["ok"])
+                self.assertFalse(self.plan.exists())
+            self.assertFalse(resolve(notes, {"expected_count": 2})["ok"])
+            fetch.assert_not_called()
+        accepted = resolve(notes)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertEqual(accepted["answer"]["tong_gia_tri_nhap"], 60)
+        self.assertTrue(r.load_snapshot(self.plan)["operations"][-1]["close"])
+        snap["policy_digest"] = policy.replace("3. Kho nhập.", "2. Nhà cung cấp khác: SAI_NCC.\n3. Kho nhập.")
+        rejected = resolve(notes)
+        self.assertTrue(rejected["ok"], rejected)
+        self.assertEqual({item["ma_ly_do"] for item in rejected["answer"]["tu_choi"]}, {"SAI_NCC"})
+        self.assertFalse(resolve(notes, {"check_supplier_mismatch": False})["ok"])
+        snap["policy_digest"] = ""
+        self.assertIn("supplier/MST", resolve(notes)["errors"][0])
+
+    def test_delivery_merged_order_and_unit_price_readback(self):
+        order = dict(vendor="V", tax="01230", warehouse="W", status="Chờ giao", receipts=[],
+                     lines={"X": dict(ordered=5, received=0, unit_price=10)})
+        other = deepcopy(order)
+        other.update(warehouse="W2")
+        other["lines"]["X"]["unit_price"] = 20
+        snap = dict(skin="/", base_url="http://shop/", orders={"DMH-1": order, "DMH-2": other},
+                    answer_keys=t.answer_keys(DELIVERY, "tong_gia_tri_nhap"))
+        note = dict(ref="P-1", vendor="V", tax="01230", final=False,
+                    lines=[["DMH-1", "X", 5, 0], ["DMH-2", "X", 5, 0]])
+        dry = r.resolve_delivery_notes(snap, [note], {}, plan_path=self.plan)
+        self.assertEqual(dry["answer"]["tong_gia_tri_nhap"], 150)
+        self.assertEqual([op["warehouse"] for op in r.load_snapshot(self.plan)["operations"]], ["W", "W2"])
+        other["lines"]["X"]["unit_price"] = 25
+        with patch.object(t, "erp_client"), patch.object(r, "_read_single_order", side_effect=[order, other]), \
+             patch.object(r, "_submit_po_action") as submit:
+            with self.assertRaisesRegex(RuntimeError, "unit price changed"):
+                r.commit_and_verify_web_task(self.plan, files_dir=self.files, answer_path=self.output)
+            submit.assert_not_called()
 
     def test_table_and_voucher_inputs(self):
         from openpyxl import Workbook

@@ -201,6 +201,18 @@ class D1ArchitectureTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
 
 
+    def test_voucher_resolver_exposed_in_code_mode_and_catalog(self):
+        names = ("discover_gui_task", "collect_voucher_evidence", "resolve_vouchers",
+                 "commit_and_verify_vouchers")
+        for name in names:
+            self.assertTrue(_describe_catalog(f"d1_gui.{name}", "python_api")["matches"])
+        result = run_code_mode(
+            f"import d1_gui\nassert tools.d1_gui is d1_gui\n"
+            f"assert all(callable(getattr(d1_gui, name)) for name in {names!r})"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class D1PublicCopyAndPerturbationTests(unittest.TestCase):
     @unittest.skipUnless(any(PUBLIC.glob("d1.*")), "Public dataset not installed")
     def test_public_copies_read_policies_build_views_and_preserve_sources(self):

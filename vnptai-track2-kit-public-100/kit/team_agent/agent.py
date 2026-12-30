@@ -24,7 +24,7 @@ from harbor.agents.terminus_2.terminus_2 import Terminus2
 from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
-from team_agent import d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
+from team_agent import d1_gui, d1_resolvers, d1_tools, d3_batches, d3_tools, oracle_d5
 from team_agent import oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
@@ -332,17 +332,19 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
             "example": _D1_EXAMPLES.get(name, f"import d1_tools, inspect\nprint(inspect.signature({api}))"),
             "usage": "Inside execute via import d1_tools or tools.d1.",
         })
-    for name, func in inspect.getmembers(d1_resolvers, inspect.isfunction):
-        if name.startswith("_") or func.__module__ != d1_resolvers.__name__:
-            continue
-        api = f"d1_resolvers.{name}"
-        catalog.append({
-            "kind": "python_api", "name": api,
-            "signature": f"{api}{inspect.signature(func, eval_str=True)}",
-            "description": inspect.getdoc(func) or name,
-            "example": _D1_RESOLVER_EXAMPLES.get(name, f"import d1_resolvers, inspect\nprint(inspect.signature({api}))"),
-            "usage": "Inside execute via import d1_resolvers or tools.d1_resolvers.",
-        })
+    for module in (d1_resolvers, d1_gui):
+        module_name = module.__name__.rsplit(".", 1)[-1]
+        for name, func in inspect.getmembers(module, inspect.isfunction):
+            if name.startswith("_") or func.__module__ != module.__name__:
+                continue
+            api = f"{module_name}.{name}"
+            catalog.append({
+                "kind": "python_api", "name": api,
+                "signature": f"{api}{inspect.signature(func, eval_str=True)}",
+                "description": inspect.getdoc(func) or name,
+                "example": _D1_RESOLVER_EXAMPLES.get(name, f"import {module_name}, inspect\nprint(inspect.signature({api}))"),
+                "usage": f"Inside execute via import {module_name} or tools.{module_name}.",
+            })
     for name, func in inspect.getmembers(d3_tools, inspect.isfunction):
         if name.startswith("_") or func.__module__ != d3_tools.__name__:
             continue
@@ -390,7 +392,7 @@ def _search_catalog(query: str) -> dict:
     ranked.sort(key=lambda item: -item[0])
     if len(tokens) == 1 and ranked and (
         (ranked[0][1]["name"].startswith("d3_tools.") and "d3" not in tokens)
-        or (ranked[0][1]["name"].startswith(("d1_tools.", "d1_resolvers.")) and "d1" not in tokens)
+        or (ranked[0][1]["name"].startswith(("d1_tools.", "d1_resolvers.", "d1_gui.")) and "d1" not in tokens)
     ):
         for i, (_, entry) in enumerate(ranked[:12]):
             if entry["kind"] == "tool":
@@ -781,17 +783,16 @@ def _d1_system_guidance(family: str) -> str:
     skill = D1_SKILL_BY_FAMILY[family]
     if family == "d1.duyet-phieu-chi-gui":
         return (
-            f"\n[D1 Hybrid Strategy — {family} | Mode: Desktop GUI /app/.gui_token | Target: 8-12 steps]\n"
-            f"1. Call `search_skill(name='{skill}')` AND start `execute`: "
-            "`import d1_tools; gc = d1_tools.gui_client(work_dir='/tmp/d1_gui'); print(gc.inspect_screen(zoom_top=True, detect_links=True))`.\n"
-            "2. Call `view_image` in parallel on `grid_path` and `top_zoom_path` to pick exact PDF link `(x, y)` (cross-check `blue_links`).\n"
-            "3. Call `gc.open_pdf(x, y, scroll_pages=1)`. Check `opened_visually`! If False, inspect `blue_links`/`top_zoom_path` — NEVER click the same miss twice.\n"
-            "4. Read EVERY policy page via `view_image`, call `gc.mark_pdf_opened(evidence, pages_read=...)`, then `gc.close_pdf_tab()`.\n"
-            "5. ALWAYS use `{\"type\": \"key\", \"keys\": [\"alt\", \"Left\"]}` or `{\"type\": \"key\", \"keys\": [\"ctrl\", \"w\"]}` (NEVER raw `\"key\": \"alt+Left\"`, which returns HTTP 400). "
-            "Batch reliable UI steps in ONE `gc.act([...])` call; check `viewport_changed` and `warnings` after every action.\n"
-            "6. Use `gc.crop_voucher_regions()` for signatures/seals, call `gc.require_pdf_opened()` before deciding, never use pipe strings `'a|b'`, "
-            "touch ONLY target-department vouchers, verify saved status on screen, then d1_tools.voucher_report(approved_amounts, rejected) + `d1_tools.write_json_checked` + "
-            f"`d1_tools.validate_d1_output('{family}', '/app/output/answer.json')`."
+            f"\n[D1 Hybrid Strategy — {family} | Desktop GUI /app/.gui_token | Target: 6–10 steps]\n"
+            f"Load search_skill(name='{skill}'). In execute: import d1_gui as g; print(g.discover_gui_task()). "
+            "View the grid, open the policy with discover_gui_task(policy_link=[x,y]), read all policy screenshots "
+            "and acknowledge them with policy_evidence/pages_read. The resolver calls d1_tools.GuiClient.mark_pdf_opened and saves state across executes. "
+            "Annotate the complete pending roster for the target department from the saved list screenshots. "
+            "Use collect_voucher_evidence to open and crop in batch, then view the contact sheets in parallel. "
+            "Read the amounts, signatures and seals. Call resolve_vouchers and commit_and_verify_vouchers in one execute. "
+            "Read saved result screenshots and submit structured readback to produce answer.json via validate_d1_output. "
+            "For a recovery_code, inspect the current screenshot and use the recovery protocol in the skill. "
+            "Only use the screenshot/action interface and key arrays in the form {'type':'key','keys':['alt','Left']}."
         )
     resolver_fn = {
         "d1.cap-nhat-gia-hang-loat": "resolve_price_updates(snap, price_items, policy_params)",
@@ -803,8 +804,14 @@ def _d1_system_guidance(family: str) -> str:
         if family == "d1.dieu-chinh-ton-kho"
         else ""
     )
+    evidence_guidance = (
+        "Pass None for trusted PDF or inline data and transcribe price-notice PNGs."
+        if family == "d1.cap-nhat-gia-hang-loat"
+        else "Pass None for trusted PDF. For PNG, include source filenames and verify file and row coverage. "
+             "Supply only disputed PDF rows/files or unclear policy values."
+    )
     return (
-        f"\n[D1 Hybrid Strategy — {family} | Mode: Web ERP /app/.session | Target: 3-6 steps]\n"
+        f"\n[D1 Hybrid Strategy — {family} | Mode: Web ERP /app/.session | Target: 4–6 steps]\n"
         "STOP: DO NOT write manual `requests`, `BeautifulSoup`, `pdftotext`, or read `app.js`! "
         "`execute` stdout truncates at 3000 chars. Use the prebuilt Hybrid Python Resolver directly:\n"
         f"1. DISCOVER (1 step total): call `search_skill(name='{skill}')` AND `execute`:\n"
@@ -813,7 +820,7 @@ def _d1_system_guidance(family: str) -> str:
         "View all required PNGs in parallel. Never re-fetch successful discovery or hand-parse PDF rows. "
         "Use d1_resolvers.snapshot_summary() for counts/schema or load_snapshot() for cached dicts.\n"
         "2. In ONE execute import d1_resolvers, set snap='/tmp/d1_snapshot.json', derive policy_params from rules. "
-        "Pass None as second argument for PDF/inline data, transcribe PNG only. "
+        f"{evidence_guidance} "
         f"res=d1_resolvers.{resolver_fn}; print(d1_resolvers.format_plan_summary(res)). "
         "If res['ok'] and no warnings or doubts, in SAME execute "
         "print(d1_resolvers.commit_and_verify_web_task(res['plan_path'])['verify']). "

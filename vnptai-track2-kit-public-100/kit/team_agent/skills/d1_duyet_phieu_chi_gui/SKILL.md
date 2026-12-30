@@ -1,72 +1,41 @@
 ---
 name: d1_duyet_phieu_chi_gui
-description: Hybrid 8-12 step desktop GUI workflow for reviewing payment vouchers on 1280x720 with valid keys array format, cursor-safe diff guard, blue-link detection, PDF-open gate and batch actions (#50).
+description: Resolver-first, screenshot-only review of payment vouchers with persistent state, batch evidence and verified answer.json.
 ---
 
-# Duyệt phiếu chi trên Desktop GUI — Hybrid (`d1.duyet-phieu-chi-gui`)
+## Duyệt phiếu chi qua Desktop GUI
 
-## Cú pháp API Desktop bắt buộc (sửa lỗi HTTP 400 #50)
-- `POST /v1/action` yêu cầu tổ hợp phím dạng **mảng `keys`**:
-  - Quay lại trang trước: `{"type": "key", "keys": ["alt", "Left"]}`
-  - Đóng tab PDF: `{"type": "key", "keys": ["ctrl", "w"]}`
-  - Cuộn/điều hướng: `{"type": "key", "keys": ["Page_Down"]}`, `{"type": "key", "keys": ["Tab"]}`, `{"type": "key", "keys": ["Return"]}`, `{"type": "scroll", "x": 640, "y": 400, "dy": 5}`
-- **TUYỆT ĐỐI KHÔNG** gửi raw `{"type": "key", "key": "alt+Left"}` (server trả HTTP 400!). `GuiClient.act` cũng tự chuẩn hóa chuỗi `"alt+Left"` sang `keys: ["alt", "Left"]`.
-- **TUYỆT ĐỐI KHÔNG** truy cập backend DB/API trực tiếp — chỉ dùng screenshot + `/v1/action`.
+Dùng `import d1_gui as g` ở mỗi execute. Session mặc định ở `/tmp/d1_gui/voucher.json` lưu danh sách mục tiêu, ảnh quy chế, ảnh phiếu, quyết định, thao tác đang chờ xác nhận và kết quả. Resolver chỉ dùng screenshot và action của `d1_tools.GuiClient`. Tọa độ lấy từ ảnh có grid đang mở. Hộp chữ có dạng `[x0,y0,x1,y1]` và bao vừa đủ chữ, tránh đường viền, nền nút và con trỏ. Điểm click có dạng `[x,y]`.
 
-## Luồng Hybrid (8–12 LLM steps)
-
-### Bước 1 — Chụp màn hình, phóng to vùng trên & phát hiện link xanh
+### 1. Mở và đọc quy chế
 ```python
-import d1_tools
-
-gc = d1_tools.gui_client(work_dir="/tmp/d1_gui")
-info = gc.inspect_screen(zoom_top=True, detect_links=True)
-print(info["theme"], info["grid_path"], info["top_zoom_path"], info["blue_links"])
+import d1_gui as g
+print(g.discover_gui_task())
+# Sau khi xem grid và xác định link
+print(g.discover_gui_task(policy_link=[x,y], scroll_pages=1))
 ```
-Gọi `view_image` **song song** trên `grid_path` và `top_zoom_path` để xác định chính xác tâm `(x, y)` của link quy chế PDF (đối chiếu với `blue_links["header_links"]`).
+Đọc mọi `policy_pages` bằng view_image song song. Dựa vào số trang trên trình xem PDF để lấy đủ ảnh. Nếu còn thiếu, dùng `discover_gui_task(policy_scroll={"type":"scroll","x":x,"y":y,"dy":5})` ở vị trí nhìn thấy trên ảnh. Gọi lại `g.discover_gui_task(policy_evidence=excerpt, pages_read=N)` với N bằng số ảnh đã trả về. Resolver đọc state từ đĩa. Nếu PDF mở cùng tab, truyền `pdf_back=[{"type":"key","keys":["alt","Left"]}]`. Nếu cần trang tiếp theo của danh sách, truyền `list_navigation` là các action đọc/điều hướng từ ảnh hiện tại. Giữ danh sách hiển thị được phiếu sau khi duyệt để Python có thể mở lại xác minh.
 
-### Bước 2 — Mở và kiểm chứng PDF quy chế
+### 2. Lập danh sách và lấy ảnh phiếu
+Đọc mọi trang danh sách. Đếm số phiếu **đúng phòng ban, đang chờ duyệt** trên từng ảnh `list_index` trước khi định vị từng dòng. `roster={"department": ten_phong, "complete": True, "page_counts": [so_phieu_tung_anh], "rows": [...]}`.
+Mỗi dòng gồm `code, department, status="pending", list_index, code_box, department_box, pending_box, click`. `click` phải nằm trong `code_box` nếu mã là link. Nếu link riêng, thêm `link_box` bao chữ link ở cùng hàng và đặt `click` trong hộp này. Đừng thêm phiếu đã xử lý hoặc phòng khác.
+
 ```python
-import d1_tools
-
-gc = d1_tools.gui_client(work_dir="/tmp/d1_gui")
-pdf_res = gc.open_pdf(x, y, scroll_pages=1)  # chờ 1.2s cho Chromium render PDF
-print(pdf_res)
+import d1_gui as g
+print(g.collect_voucher_evidence(roster))
 ```
-- **Kiểm tra `pdf_res["opened_visually"]`**:
-  - Nếu `False`: **DỪNG click lặp lại**! Xem `pdf_res["blue_links"]` / `top_zoom_path` để chọn đúng tâm link (diff nhỏ ~400px chỉ là di chuột/hover, `viewport_changed` đã lọc sẵn).
-  - Nếu `True`: gọi `view_image` **song song** cho tất cả ảnh trong `pdf_res["page_paths"]` để đọc đủ mọi điều khoản, hạn mức và **thứ tự ưu tiên mã lý do**.
+Có thể truyền `back_actions` nếu chi tiết mở tab mới, và `seek_actions` để dò lại vị trí khi cuộn hoặc đổi trang. Dùng mảng `keys`, ví dụ `[{"type":"key","keys":["Home"]},{"type":"key","keys":["Page_Down"]}]`. Xem `contact_sheets` song song. Khi chữ ký, dấu hoặc số tiền mờ, chỉ xem các crop liên quan. Tọa độ ghi theo grid từng phiếu trong `inspected` của session, không theo tọa độ contact sheet.
 
-### Bước 3 — Đánh dấu đã đọc PDF & đóng tab về danh sách
+### 3. Quyết định và commit trong cùng execute
+`decisions` là list có đúng một dict mỗi phiếu. Điền `code, department, status="pending", amount` theo ảnh và `decision="approve"` hoặc `"reject"` theo quy chế. Đánh dấu `identity_box` quanh mã phiếu chi trong chi tiết, `department_box` quanh phòng ban, `pending_box` quanh trạng thái chờ, `amount_box` quanh số tiền và `submit_box` quanh chữ trên nút cần click. Từ chối cần một `reason` trong danh sách mã theo quy chế, `reason_box` quanh placeholder hoặc nhãn duy nhất của ô lý do. Nếu lấy nhãn ngoài ô, thêm `reason_offset=[dx,dy]` để định vị ô nhập theo nhãn. Duyệt không cần lý do.
+
 ```python
-import d1_tools
-
-gc = d1_tools.gui_client(work_dir="/tmp/d1_gui")
-gc.mark_pdf_opened("<trích dẫn ngắn hạn mức/điều khoản>", pages_read=len(pdf_res["page_paths"]))
-back = gc.close_pdf_tab(with_grid=True)  # thử ctrl+w, tự fallback alt+Left
-print(back["method"], back["viewport_changed"], back["blue_links"])
-```
-Xem `back["grid_path"]` để rà soát danh sách (gộp lọc phòng ban + `Chờ duyệt` trong 1 lượt `gc.act([...])` nếu có bộ lọc).
-
-### Bước 4 — Xử lý từng phiếu mục tiêu (gộp thao tác để giảm steps)
-- Mở từng phiếu của đúng phòng ban mục tiêu đang `Chờ duyệt` (không chạm phòng khác).
-- Gọi `gc.crop_voucher_regions(scale=1.8)` và `view_image` xem vùng chữ ký trưởng bộ phận, chữ ký & con dấu giám đốc (nếu quy chế yêu cầu).
-- Gọi `gc.require_pdf_opened()` trước khi quyết định. Chỉ chọn **MỘT** mã lý do đơn (không chứa `|`).
-- Gộp chuỗi thao tác chắc chắn vào **1 lần `gc.act([...])`** (vd: click ô lý do → type → click Từ chối; nếu `/quan-ly` có bước xác nhận 2 tầng thì bấm xác nhận ngay).
-- Sau mỗi thao tác ghi, xem ảnh xác nhận trạng thái thực (`Đã duyệt` / `Từ chối` + mã lý do).
-
-### Bước 5 — Kiểm tra lại danh sách, ghi & validate `answer.json`
-Xác nhận không còn phiếu nào của phòng mục tiêu ở trạng thái `Chờ duyệt`, sau đó:
-```python
-import d1_tools
-
-# approved_amounts là dict mã phiếu -> số tiền đã xác nhận trên màn hình
-report = d1_tools.voucher_report(approved_amounts, rejected_dict)
-d1_tools.write_json_checked("/app/output/answer.json", report)
-check = d1_tools.validate_d1_output("d1.duyet-phieu-chi-gui", "/app/output/answer.json")
-assert check["valid"], check
+import d1_gui as g
+g.resolve_vouchers(decisions, reason_codes=codes_from_policy)
+print(g.commit_and_verify_vouchers())
 ```
 
-## Lưu ý
-- Không in `/app/.gui_token`.
-- Nếu `warnings` có `REPETITION_GUARD` hoặc `NO_PROGRESS_GUARD`, đổi ngay chiến lược (xem `top_zoom_path` / `blue_links` hoặc phím `Tab`/`Return`).
+### 4. Verify từ ảnh sau ghi
+Xem `result_sheets` song song. Dùng ảnh grid riêng nếu ô chữ nhỏ. Truyền `readback` là list gồm `code, department, status` ("approved"/"rejected"), `identity_box, department_box, status_box` đọc lại từ ảnh kết quả. Với duyệt, thêm `amount, amount_box`. Với từ chối, thêm `reason, reason_box`. Gọi `g.commit_and_verify_vouchers(readback=readback, verify_only=True)`. Chỉ khi đủ phiếu, mã, phòng ban, lý do và tổng tiền khớp thì resolver ghi `answer.json` rồi chạy `d1_tools.validate_d1_output`.
+
+Nếu cần recovery, gọi `g.commit_and_verify_vouchers()` để chụp ảnh hiện tại. Với modal đúng mã phiếu, truyền `recovery` gồm `code, department, status="confirmation", identity_box, confirm_box`. Nếu lưu thành công, truyền mã, phòng, trạng thái và lý do thấy trên ảnh với `status="approved"` hoặc `"rejected"` rồi verify ảnh kết quả. Nếu chưa lưu, quay về danh sách bằng thao tác đọc, xác nhận đúng phiếu vẫn chờ và truyền `status="pending"`. Một lỗi ghi file sau khi app đã xác minh có thể phục hồi bằng `verify_only=True`.
