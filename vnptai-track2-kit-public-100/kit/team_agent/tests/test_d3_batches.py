@@ -58,6 +58,36 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(batches.parse_review(batch, json.dumps(rows)),
                          {"a": ["CCCD"], "b": ["HO_CHIEU", "SDT"]})
 
+    def test_crossed_rows_are_blanked_and_checked_rows_survive(self):
+        from PIL import Image, ImageDraw
+
+        image = Image.new("RGB", (400, 100), "white")
+        draw = ImageDraw.Draw(image)
+        for y in (10, 40, 70):
+            draw.line((10, y, 390, y), fill="black")
+        for x in (10, 300, 390):
+            draw.line((x, 10, x, 70), fill="black")
+        for top in (17, 47):
+            draw.text((20, top + 3), "0912345678", fill="black")
+            draw.rectangle((336, top, 352, top + 16), outline="black", width=2)
+        draw.line((340, 26, 343, 29), fill="black", width=2)
+        draw.line((343, 29, 348, 21), fill="black", width=2)
+        draw.line((340, 51, 348, 59), fill="black", width=2)
+        draw.line((340, 59, 348, 51), fill="black", width=2)
+        out, blanked = d3_tools.mask_rejected_rows(image)
+        self.assertEqual(blanked, 1)
+        self.assertEqual(out.crop((15, 45, 290, 65)).getextrema()[0], (255, 255))
+        self.assertLess(out.crop((15, 15, 290, 35)).getextrema()[0][0], 128)
+
+    def test_ocr_rows_with_cancelled_labels_are_ignored(self):
+        batch = dict(kind="pii_rows", keys=["a"], indices=["0"], excluded=[])
+        rows = {"0": ["Số thử nghiệm (bỏ): 031 642 285 031", "Số mẫu đã hủy: 001 531 470 698",
+                      "SDT thử nghiệm: 0982 182 425"]}
+        self.assertEqual(batches.parse_review(batch, json.dumps(rows)), {"a": []})
+
+    def test_missing_tax_code_does_not_hide_following_phone(self):
+        self.assertEqual(d3_tools.scan_pii_text("Mã số thuế không có, di động: 0912345678"), {"SDT"})
+
     def test_clean_review_validates_paths_and_dates(self):
         batch = dict(kind="documents", indices=["2"], keys=["chia_se/x.png"])
         for row in [["../DA-1", "bao_cao", "2026-01-01", "ok"],

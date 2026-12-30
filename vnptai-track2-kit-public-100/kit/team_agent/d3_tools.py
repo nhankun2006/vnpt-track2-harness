@@ -279,6 +279,53 @@ def focus_scan_tables(pages):
     return tables or pages
 
 
+def mask_rejected_rows(page):
+    """Blank table rows ticked ✗ so OCR never sees them. No model call.
+
+    A cross mirrors onto itself left to right; a check mark does not.
+    Returns (page, number of blanked rows).
+    """
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+    page = page.convert("RGB")
+    ink = page.convert("L").point(lambda v: 255 if v < 160 else 0)
+    width, height = ink.size
+    data = ink.tobytes()
+    rules = [y for y in range(height) if data.count(255, y * width, (y + 1) * width) >= width * 0.7]
+    draw = ImageDraw.Draw(page)
+    blanked = 0
+    for top, bottom in zip(rules, rules[1:]):
+        rows = bottom - top - 1
+        if rows < 12:
+            continue
+        band = ink.crop((0, top + 1, width, bottom))
+        pixels = band.tobytes()
+        walls = [x for x in range(width) if pixels[x::width].count(255) >= rows * 0.95]
+        for left, right in reversed(list(zip(walls, walls[1:]))):
+            if right - left < 12:
+                continue
+            cell = band.crop((left + 2, 0, right - 1, rows))
+            box = cell.getbbox()
+            if not box:
+                continue
+            w, h = box[2] - box[0], box[3] - box[1]
+            if not (8 <= h and 0.75 <= w / h <= 1.35):
+                break  # rightmost content is text, not a tick box
+            mark = cell.crop(box).crop((w // 4, h // 4, w - w // 4, h - h // 4))
+            thick = mark.filter(ImageFilter.MaxFilter(3))
+            flipped = ImageOps.mirror(thick)
+            both = sum(a and b for a, b in zip(thick.tobytes(), flipped.tobytes()))
+            either = sum(a or b for a, b in zip(thick.tobytes(), flipped.tobytes()))
+            mw, mh = mark.size
+            quadrants = [mark.crop((x, y, x + mw // 2, y + mh // 2)).getbbox()
+                         for x in (0, mw - mw // 2) for y in (0, mh - mh // 2)]
+            if either and both / either > 0.7 and all(quadrants):
+                draw.rectangle((walls[0] + 2, top + 2, walls[-1] - 2, bottom - 2), fill="white")
+                blanked += 1
+            break
+    return page, blanked
+
+
 def build_visual_sheets(
     paths: list[str | Path],
     out_dir: str | Path,
@@ -290,6 +337,7 @@ def build_visual_sheets(
     base_dir: str | Path | None = None,
     page_stack: str = "auto",
     focus_tables: bool = False,
+    drop_rejected: bool = False,
 ) -> list[dict]:
     """Pack PNG/JPEG images and scanned PDFs into labeled contact-sheet PNGs.
 
@@ -331,10 +379,14 @@ def build_visual_sheets(
                 n_pages = len(pages)
                 if focus_tables:
                     pages = focus_scan_tables(pages)
+                if drop_rejected:
+                    pages = [mask_rejected_rows(page)[0] for page in pages]
                 stitched = _stitch_pages(pages, page_stack=page_stack)
             else:
                 with Image.open(path) as img:
                     stitched = img.convert("RGB")
+                if drop_rejected:
+                    stitched = mask_rejected_rows(stitched)[0]
                 n_pages = 1
             label = f"[{item_index}] {key}" if n_pages == 1 else f"[{item_index}] {key} ({n_pages} pages)"
             panels.append(_make_panel(stitched, label))
@@ -665,7 +717,7 @@ def scan_pii_text(text: str, *, excluded: set[str] | list[str] = ()) -> set[str]
     token_pat = r"(?:(?:\d[ -]?){11}\d|(?:0|\+84[ .]?)[35789](?:[ .]?\d){8}|[A-Za-z]\d{7})"
     cccd_pat = r"(?<!\w)(?:\d[ -]*){11}\d(?!\w)"
     sdt_pat = r"(?<!\w)(?:0|\+84[ .]?)[35789](?:[ .]?\d){8}(?!\w)"
-    mst_pat = r"(?:\bMST\b|mã số thuế)[^\d;|\n]{0,35}(?:\d[ .-]?){10,13}"
+    mst_pat = r"(?:\bMST\b|mã số thuế)[^\d;,|\n]{0,35}(?:\d[ .-]?){10,13}"
 
     for raw_line in text.splitlines():
         for segment in re.split(r"[;|\t]+", raw_line):

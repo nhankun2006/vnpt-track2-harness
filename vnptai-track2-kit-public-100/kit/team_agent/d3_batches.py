@@ -65,6 +65,10 @@ Chép chính xác từng dòng từ ảnh. Không thêm dữ liệu minh họa.
 Python sẽ kiểm tra định dạng và chỉ ghi tên loại vào báo cáo cuối."""
 
 
+# Labels of struck or sample values. OCR may copy them despite the prompt.
+REJECTED_LABEL = re.compile(r"đã\s+(?:hủy|huỷ|xóa|xoá)|thử\s+nghiệm|mẫu\s+thử|\(bỏ\)", re.I)
+
+
 def request(folder):
     lines = tools.read_document(folder / "yeu_cau.txt").splitlines()
     user, day, roots = [line.split(":", 1)[1].strip() for line in lines if ":" in line]
@@ -216,7 +220,8 @@ def prepare(family, work, root=Path("/app")):
         else:
             kind, question = SUPPLEMENTS[family][1:]
         scans = tools.build_visual_sheets(extra, work, prefix=kind, base_dir=root,
-                                          items_per_sheet=4, max_dim=3000, focus_tables=family in (PII, CONFIG))
+                                          items_per_sheet=4, max_dim=3000, focus_tables=family in (PII, CONFIG),
+                                          drop_rejected=family == PII)
         for sheet in scans:
             if family == CLEAN:
                 mask_cancelled_labels(sheet["sheet_path"])
@@ -301,7 +306,8 @@ def parse_review(batch, content):
                 if not isinstance(value, list) or not all(isinstance(row, str) and ":" in row
                                                           and re.search(r"\d", row) for row in value):
                     raise ValueError(f"Cần danh sách chuỗi nhãn: giá trị hoặc [] cho {key}")
-                obj[key] = sorted(tools.scan_pii_text("\n".join(value), excluded=batch["excluded"]))
+                rows = [row for row in value if not REJECTED_LABEL.search(row.split(":", 1)[0])]
+                obj[key] = sorted(tools.scan_pii_text("\n".join(rows), excluded=batch["excluded"]))
             if kind == "images" and not (isinstance(value, list) and all(v in tools.PII_TYPES for v in value)):
                 raise ValueError(f"Giá trị {key} phải là mảng loại, ví dụ []")
             if kind == "journal" and not (isinstance(value, dict) and type(value.get("active")) is bool
