@@ -810,6 +810,108 @@ class D1GuiRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list_reads, 2)
         self.assertTrue(any("'x': 310, 'y': 175" in c for c in events), events)
 
+    def test_strict_director_boundary_beats_duplicate_model_hint(self):
+        policy = {"limit": 500, "director_required_above": 200,
+                  "valid_codes": ["NO_APPROVAL"],
+                  "reasons": {"missing_director": "NO_APPROVAL", "missing_stamp": "NO_APPROVAL"}}
+        info = {"amount": 200, "has_head_signature": True, "has_director_signature": False,
+                "has_director_stamp": False, "extra_violation": "NO_APPROVAL"}
+        self.assertEqual(d1_gui_runner.compute_voucher_decision(info, policy), ("approve", None))
+        info["amount"] += 1
+        self.assertEqual(d1_gui_runner.compute_voucher_decision(info, policy), ("reject", "NO_APPROVAL"))
+
+    def test_breadcrumb_ignores_toolbar_and_solid_buttons(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "desktop.png"
+            im = Image.new("RGB", (1280, 720), "white")
+            draw = ImageDraw.Draw(im)
+            draw.line((15, 48, 90, 48), fill="blue")
+            draw.rectangle((72, 180, 150, 210), fill="blue")
+            draw.line((320, 115, 375, 115), fill="blue")
+            im.save(p)
+            self.assertEqual(d1_gui._return_link(p), [348, 110])
+
+    def test_row_reuse_requires_same_glyphs(self):
+        with TemporaryDirectory() as tmp:
+            p, q = Path(tmp) / "old.png", Path(tmp) / "new.png"
+            im = Image.new("RGB", (1280, 720), "white")
+            draw = ImageDraw.Draw(im)
+            draw.text((12, 240), "PC-9876", fill="blue")
+            im.save(p)
+            draw.text((12, 208), "Updated", fill="black")
+            im.save(q)
+            self.assertTrue(d1_gui._unchanged_row(q, p, [40, 247]))
+            draw.text((120, 240), "Changed", fill="black")
+            im.save(q)
+            self.assertFalse(d1_gui._unchanged_row(q, p, [40, 247]))
+
+    def test_pager_deduplicates_digit_and_underline(self):
+        import numpy as np
+        blue = np.zeros((720, 1280), dtype=bool)
+        for x in (200, 218):
+            blue[652:656, x:x+8] = True
+            blue[658, x:x+8] = True
+            blue[661, x:x+10] = True
+        links = d1_gui._pager_links(blue, (160, 610, []))
+        self.assertEqual(len(links), 2)
+        self.assertLess(links[0][0], links[1][0])
+
+    def test_audit_finds_pending_target_on_later_page(self):
+        with TemporaryDirectory() as tmp:
+            def table(path, pending, other=False, pager=False):
+                im = Image.new("RGB", (1280, 720), "white")
+                draw = ImageDraw.Draw(im)
+                for x in (10, 90, 290, 470, 620, 900, 1010, 1220):
+                    draw.line((x, 200, x, 240), fill="gray")
+                draw.line((18, 225, 76, 225), fill="blue")
+                draw.text((100, 213), "Other" if other else "Department", fill="black")
+                draw.text((912, 213), "CD" if pending else "DD", fill="black")
+                if pager:
+                    draw.rectangle((122, 260, 128, 266), fill="blue")
+                    draw.line((121, 269, 129, 269), fill="blue")
+                im.save(path)
+
+            sample = Path(tmp) / "initial.png"
+            table(sample, True)
+            calls = []
+
+            def act(action, *, save_path, **kwargs):
+                calls.append(action["type"])
+                if action["type"] == "click":
+                    table(save_path, True)
+                    return {"viewport_changed": True}
+                return {"viewport_changed": False}
+
+            gc = SimpleNamespace(act=act, screenshot=lambda path, **kw: table(path, True, other=True, pager=True))
+            with patch.object(d1_gui, "_make_gui_client", return_value=gc):
+                result = d1_gui.scan_pending_pages(sample, [47, 220], work_dir=tmp)
+            self.assertEqual(calls, ["key", "click"])
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["pending"], [47, 220])
+
+    def test_compact_status_audit_separates_cd_from_dd(self):
+        with TemporaryDirectory() as tmp:
+            def table(path, approved=False):
+                im = Image.new("RGB", (1280, 720), "white")
+                draw = ImageDraw.Draw(im)
+                for x in (10, 90, 290, 470, 620, 900, 968, 1220):
+                    draw.line((x, 200, x, 240), fill="gray")
+                draw.line((18, 225, 76, 225), fill="blue")
+                draw.text((100, 213), "Department", fill="black")
+                for x in (914, 925):
+                    draw.rectangle((x, 214, x+7, 224), outline="black", width=2)
+                if not approved:
+                    draw.rectangle((920, 216, 921, 222), fill="white")
+                im.save(path)
+
+            sample = Path(tmp) / "sample.png"
+            table(sample)
+            gc = SimpleNamespace(screenshot=lambda path, **kw: table(path, approved=True),
+                                 act=lambda *args, **kw: {"viewport_changed": False})
+            with patch.object(d1_gui, "_make_gui_client", return_value=gc):
+                result = d1_gui.scan_pending_pages(sample, [47, 220], work_dir=tmp)
+            self.assertTrue(result["complete"])
+
     def test_detect_doc_red_ink(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
