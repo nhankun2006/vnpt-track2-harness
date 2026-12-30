@@ -264,6 +264,21 @@ def _save_png_bounded(image, target: Path, *, max_dim: int, max_bytes: int = MAX
     return [current.width, current.height]
 
 
+def focus_scan_tables(pages):
+    """For scanned forms, prioritize grids over cover pages. Keep all pages if uncertain."""
+    tables = []
+    for page in pages:
+        gray = page.convert("L")
+        ink = gray.point(lambda v: int(v < 190)).tobytes()
+        width = gray.width
+        # Count full-width rules. Cover pages have only the two outer borders.
+        rows = [y for y in range(gray.height)
+                if sum(ink[y * width:(y + 1) * width]) >= width * 0.75]
+        if sum(i == 0 or y > rows[i - 1] + 1 for i, y in enumerate(rows)) >= 5:
+            tables.append(page.crop((0, max(0, rows[0] - 4), width, min(gray.height, rows[-1] + 5))))
+    return tables or pages
+
+
 def build_visual_sheets(
     paths: list[str | Path],
     out_dir: str | Path,
@@ -274,6 +289,7 @@ def build_visual_sheets(
     max_dim: int = MAX_SHEET_DIM,
     base_dir: str | Path | None = None,
     page_stack: str = "auto",
+    focus_tables: bool = False,
 ) -> list[dict]:
     """Pack PNG/JPEG images and scanned PDFs into labeled contact-sheet PNGs.
 
@@ -313,6 +329,8 @@ def build_visual_sheets(
             if ext == ".pdf":
                 pages = render_pdf_pages(path)
                 n_pages = len(pages)
+                if focus_tables:
+                    pages = focus_scan_tables(pages)
                 stitched = _stitch_pages(pages, page_stack=page_stack)
             else:
                 with Image.open(path) as img:
@@ -645,9 +663,9 @@ def scan_pii_text(text: str, *, excluded: set[str] | list[str] = ()) -> set[str]
     excluded_norm = {normalize_id_token(v) for v in excluded if str(v).strip()}
     found: set[str] = set()
     token_pat = r"(?:(?:\d[ -]?){11}\d|(?:0|\+84[ .]?)[35789](?:[ .]?\d){8}|[A-Za-z]\d{7})"
-    cccd_pat = r"(?<!\w)(?:\d[ -]?){11}\d(?!\w)"
+    cccd_pat = r"(?<!\w)(?:\d[ -]*){11}\d(?!\w)"
     sdt_pat = r"(?<!\w)(?:0|\+84[ .]?)[35789](?:[ .]?\d){8}(?!\w)"
-    mst_pat = r"(?:\bMST\b|mã số thuế)\s*[:#-]?\s*(?:\d[ .-]?){10,13}"
+    mst_pat = r"(?:\bMST\b|mã số thuế)[^\d;|\n]{0,35}(?:\d[ .-]?){10,13}"
 
     for raw_line in text.splitlines():
         for segment in re.split(r"[;|\t]+", raw_line):

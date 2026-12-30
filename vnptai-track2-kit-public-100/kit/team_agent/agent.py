@@ -1010,7 +1010,8 @@ class TeamAgent(BaseAgent):
             facts, extra = {}, {}
             for batch in json.loads(manifest.read_text()):
                 prompt = batch["prompt"]
-                if batch["kind"] == "images":
+                if batch["kind"] == "pii_rows":
+                    batch["excluded"] = facts["excluded"]
                     prompt += "\nMã loại trừ: " + json.dumps(facts["excluded"], ensure_ascii=False)
                 content = [{"type": "text", "text": prompt}]
                 for name in batch["images"]:

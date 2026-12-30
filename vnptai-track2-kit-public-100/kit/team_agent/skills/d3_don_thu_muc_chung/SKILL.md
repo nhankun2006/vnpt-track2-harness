@@ -13,11 +13,13 @@ Khi đề bài yêu cầu sắp xếp tài liệu dự án trong `/app/chia_se/`
 - `/app/chia_se/`: cây thư mục con chứa `.txt`, `.docx`, `.pdf` (có thể có chữ hoặc PDF scan nhiều trang) và `.png`. Tên tệp như `final`, `chot`, `nhap` thường gây nhiễu.
 - Có thể xuất hiện các tệp trùng byte (SHA-256) nằm ở những thư mục con khác nhau.
 
-## Chiến lược giải bài hiệu quả (mục tiêu 4–6 lượt LLM)
-1. **Batch discovery (`execute`)**: Chụp hash toàn bộ `/app/files/` và `/app/chia_se/`, đọc quy chế/phụ lục/danh mục, liệt kê toàn bộ tệp, gom nhóm trùng SHA-256, trích nội dung text của `.txt`/`.docx`/PDF có chữ. Chỉ đưa các bản scan **duy nhất** (dedup theo hash!) vào contact sheet bằng `d3_tools.build_visual_sheets`.
-2. **Đọc ảnh song song (`view_image`)**: Mở tất cả các contact sheet trong **cùng một lượt** (tối đa 4 ảnh/nhóm). Đọc cho mỗi `[idx]`: mã dự án `DA-...`, loại (`ke_hoach` / `bao_cao` / `bien_ban` / `thiet_ke`), `Ngày phê duyệt cuối` (hoặc `Ngày tài liệu` nếu chỉ có một mốc), và trạng thái (`ok` / `draft` / `held`).
-3. **Tổng hợp & xuất kết quả (`execute`)**: Áp dụng quy chế + mốc `ngay_chot` của dự án `DA_CHOT`, chọn đúng 1 bản mới nhất cho mỗi `(ma_du_an, loai)` hợp lệ, sao chép có kiểm hash sang `/app/output/da_sap_xep/<DA-...>/<loai><đuôi_gốc>`, ghi `/app/output/answer.json`.
-4. **Validate (`execute`)**: Chạy `validate_d3_output` và `verify_source_integrity`, đọc lại `answer.json` trước khi kết thúc.
+## Đọc hồ sơ theo lô
+Mỗi chỉ số ứng với một tệp, có thể nhiều trang. Chỉ trích dữ kiện theo JSON được yêu cầu.
+Kế hoạch triển khai → ke_hoach, Báo cáo tiến độ → bao_cao, Biên bản rà soát → bien_ban, Tài liệu thiết kế → thiet_ke.
+Dùng ngày ký phê duyệt cuối hoặc ngày tài liệu khi chỉ có một mốc. Chuyển DD/MM/YYYY sang YYYY-MM-DD.
+“Bản thảo máy trạm” mô tả lịch sử. Chỉ chọn draft khi trạng thái hiện tại là dự thảo chưa ban hành.
+GIU_LAI hoặc dấu NIÊM PHONG KIỂM TOÁN còn hiệu lực → held. Bỏ dấu bị gạch và dòng ✗.
+Python đối chiếu danh mục, lọc ngày chốt, chọn phiên bản, sao chép và kiểm tra tệp.
 
 ## Các tool nên sử dụng
 - `execute` + `import d3_tools`:
