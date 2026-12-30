@@ -157,6 +157,8 @@ def desktop(actions, report=None):
     headers = {"Authorization": "Bearer " + Path("/app/.gui_token").read_text().strip()}
     base = "http://gui.local:8000/v1/"
     for action in actions:
+        if action["type"] == "key" and "key" in action:
+            action = {"type": "key", "keys": action["key"].split("+")}
         response = requests.post(base + "action", headers=headers, json=action, timeout=8, allow_redirects=False)
         if response.status_code == 422 and "type" in action:
             action = dict(action)

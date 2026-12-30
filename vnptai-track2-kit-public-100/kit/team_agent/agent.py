@@ -25,7 +25,7 @@ from openai import AsyncOpenAI
 
 from team_agent import oracle_xem_bao_cao, oracle_xem_hop_dong, oracle_xem_tim_hoa_don
 from team_agent import d3_batches, d3_tools, oracle_d5
-from team_agent import oracle_chon_nha_cung_cap as suppliers
+from team_agent import d5_desktop, oracle_chon_nha_cung_cap as suppliers
 from team_agent import oracle_receipts, oracle_cap_nhat_thong_tin_khach as customers
 from team_agent import oracle_bang_cong_luong, oracle_cong_theo_thang, oracle_dien_gia_tri
 from team_agent import oracle_duyet_thanh_toan_ncc
@@ -246,6 +246,10 @@ with tempfile.NamedTemporaryFile(mode='w', suffix='.html') as f:
         catalog.append(dict(kind='python_api', name=name, signature=f'tools.{name}({signature})',
                             description=description, example=example, usage='Inside execute only.'))
     catalog.extend([
+        {'kind': 'skill', 'name': 'd5_desktop',
+         'description': 'Desktop mail, báo giá và cập nhật hồ sơ khách hàng qua d5_screen.capture.',
+         'read_with': {'tool': 'search_skill', 'arguments': {'name': 'd5_desktop'}},
+         'python_api': "tools.search_skill(name='d5_desktop')", 'example': examples['search_skill']},
         {'kind': 'skill', 'name': 'batch_processing',
          'description': 'Batch fetch repeated HTML links, deduplicate, aggregate and resume cached reads.',
          'read_with': {'tool': 'search_skill', 'arguments': {'name': 'batch_processing'}},
@@ -899,8 +903,8 @@ class TeamAgent(BaseAgent):
         except Exception as exc:
             return f"Tool failed ({type(exc).__name__}): {exc}", None
 
-    async def _vouchers(self, dept, environment, deadline, steps, call_model, family, module=vouchers):
-        review = module.Review(dept) if module is vouchers else module.Review()
+    async def _vouchers(self, dept, environment, deadline, steps, call_model, family):
+        review = vouchers.Review(dept)
         actions = []
         for _ in range(MAX_STEPS):
             if deadline - time.monotonic() < 2:
@@ -926,7 +930,7 @@ class TeamAgent(BaseAgent):
                 raise RuntimeError("Missing desktop screenshot")
             record = {}
             steps.append(record)
-            prompt = module.PROMPT + json.dumps(vars(review), ensure_ascii=False)
+            prompt = vouchers.PROMPT + json.dumps(vars(review), ensure_ascii=False)
             await call_model(record, messages=[{"role": "user", "content": [
                 {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": image}},
             ]}], max_tokens=1024)
@@ -1339,19 +1343,36 @@ class TeamAgent(BaseAgent):
                 if await self._review_documents(route, instruction, environment, deadline, steps, call_model):
                     return
                 self._save(steps, secret)
+            desktop = None
             if route and route.family == "d5.cap-nhat-thong-tin-khach" and "THIEU_DAU" in instruction:
-                if await self._vouchers(None, environment, deadline, steps, call_model, route.family, customers):
-                    return
+                desktop = customers
             if route and route.family == "d5.chon-nha-cung-cap" and "bi_loai" in instruction:
-                if await self._vouchers(None, environment, deadline, steps, call_model, route.family, suppliers):
-                    return
-            if route and (route.family in oracle_receipts.SOLVERS or route.family in oracle_d5.SOLVERS):
+                desktop = suppliers
+            if desktop and not {"PIL", "requests"}.issubset(self._runtime.libraries):
+                desktop = None
+            if route and (desktop or route.family in oracle_receipts.SOLVERS or route.family in oracle_d5.SOLVERS):
                 async def receipt_tool(name, args):
                     call = {"id": f"receipt_{len(steps)}", "name": name, "arguments": json.dumps(args)}
                     steps.append({"started_at": _timestamp(), "oracle_family": route.family, "tool_calls": [call]})
                     call["result"], image = await self._tool(name, call["arguments"], environment,
                                                              deadline - time.monotonic())
                     return call["result"], image
+
+                if desktop:
+                    async def read_screen(prompt, image):
+                        record = {"oracle_family": route.family}
+                        steps.append(record)
+                        await call_model(record, max_tokens=768, messages=[
+                            {"role": "system", "content": d5_desktop.SYSTEM},
+                            {"role": "user", "content": [
+                                {"type": "text", "text": prompt},
+                                {"type": "image_url", "image_url": {"url": image}},
+                            ]},
+                        ])
+                        return record["content"]
+
+                    await d5_desktop.Session(receipt_tool, read_screen, self._runtime.root).run(desktop)
+                    return
 
                 async def transcribe(content, *, review=False, names=False):
                     selected = model

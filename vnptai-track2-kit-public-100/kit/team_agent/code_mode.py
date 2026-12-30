@@ -16,6 +16,7 @@ from workspace import Workspace
 AVAILABLE_SKILLS = (
     'table_manipulate',
     'batch_processing',
+    'd5_desktop',
     'd3_don_thu_muc_chung',
     'd3_khoi_phuc_sao_luu',
     'd3_phan_tich_nhat_ky',

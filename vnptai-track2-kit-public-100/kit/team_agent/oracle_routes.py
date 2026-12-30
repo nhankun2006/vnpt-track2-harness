@@ -145,17 +145,17 @@ ROUTES = (
     Route(
         "d5.cap-nhat-thong-tin-khach", ('gui.local', 'cập nhật hồ sơ', 'mã số doanh nghiệp'),
         "Lọc yêu cầu đang mở trên desktop. Ghép mã số doanh nghiệp hiện có với thư và chứng nhận "
-        "trước khi cập nhật từng trường được phép."
+        "theo giờ nhận mới nhất. Đọc skill d5_desktop. Ghi nhớ mã đã xem, bỏ qua thư cũ, chỉ đóng phiếu hợp lệ và kiểm tra từng thư đã gửi."
     ),
     Route(
         "d5.chon-nha-cung-cap", ('gui.local', 'báo giá', 'nhà cung cấp'),
         "Đọc thư và báo giá qua desktop, kiểm tra chữ ký, dấu, hiệu lực và hạn giao. Tính tổng chi "
-        "phí giao đủ từng kho rồi chọn báo giá hợp lệ tốt nhất."
+        "phí giao đủ từng kho rồi chọn báo giá hợp lệ tốt nhất. Đọc skill d5_desktop, xem từng mã thư một lần, phân biệt trang xác nhận với bảng thư đã gửi."
     ),
     Route(
         "d5.doi-chieu-ba-ben", ('đối chiếu ba bên', 'phiếu chi'),
         "Ghép phiếu với đơn mua, chứng từ nhận hàng và hóa đơn tại ngày chốt. Kiểm tra sai lệch "
-        "từng dòng trước khi xử lý phiếu và ghi lý do."
+        "từng dòng trước khi xử lý phiếu và ghi lý do. Đọc riêng quy chế, kiểm tra đủ MST, SKU, số lượng, đơn giá và tổng từng đơn trước khi ghi."
     ),
     Route(
         "d5.don-hang-b2b", ('đơn đặt hàng', 'bang_gia.xlsx', 'hộp thư'),
@@ -165,12 +165,12 @@ ROUTES = (
     Route(
         "d5.ho-so-du-thau", ('mời thầu', '/ho_so/'),
         "Đọc đầy đủ thư, đính chính và công văn làm rõ. Đối chiếu hiệu lực và tiêu chuẩn kỹ thuật "
-        "trước khi sao chép hồ sơ và kiểm tra danh mục."
+        "trước khi sao chép hồ sơ và kiểm tra danh mục. Chuẩn hóa ngày theo ngày/tháng/năm, mỗi tệp một bản ghi. Đọc lại riêng tệp lỗi."
     ),
     Route(
         "d5.tra-cuu-bao-hanh", ('kiểm tra bảo hành', 'serial'),
         "Lọc yêu cầu đang mở, xác thực số serial trên tem và ghép với hồ sơ thiết bị. Đối chiếu "
-        "thời hạn, điều kiện bảo hành rồi kiểm tra phản hồi."
+        "thời hạn, điều kiện bảo hành rồi kiểm tra phản hồi. Đọc chính sách riêng trước tem, gộp các khoảng sửa theo quy định. Đối chiếu mã thư đã gửi trước khi thử lại."
     ),
     Route(
         "d6.ap-dung-ma-giam-gia", ('mã giảm giá', 'thể lệ khuyến mãi'),

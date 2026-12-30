@@ -7,9 +7,6 @@ import re
 FAMILY = "d5.tra-cuu-bao-hanh"
 MARKERS = ("so_bao_hanh.xlsx", "dong_ticket", "han_bao_hanh")
 LIBS = ("requests", "bs4", "openpyxl")
-PROMPT = """Tem: {"serial":"SN..."} đúng dòng hiệu lực ✓, không dùng mã bị thu hồi ✗.
-Chính sách: {"reset":true nếu tính lại từ ngày trả đổi mới,
-"merge":true nếu gộp khoảng sửa trùng,"exclude":true nếu loại lỗi người dùng}."""
 
 
 def decide(today, delivered, months, history, policy):
@@ -61,12 +58,27 @@ def shipment(site, order):
     return delivered, sku
 
 
+def policy_rules(text):
+    text = " ".join(text.casefold().replace("_", " ").split())
+    if (re.search(r"ngày trả của lần (đổi mới|doi moi) gần nhất", text)
+            and "chỉ cộng số ngày hợp nhất" in text
+            and "không gia hạn" in text and "không được cộng" in text):
+        return dict(reset=True, merge=True, exclude=True)
+    raise ValueError("Unrecognized warranty clauses")
+
+
 def collect(site, instruction, pages):
-    from d5_web import scan, require
+    from d5_web import scan, require, pdf
     today = datetime.strptime(re.search(r"\d\d/\d\d/\d{4}", instruction)[0], "%d/%m/%Y").date().isoformat()
     policy = Path("/app/files/chinh_sach_bao_hanh_bo_sung.pdf")
+    rules = {}
     if policy.exists():
-        scan(policy.read_bytes(), "Chính sách", pages)
+        document = policy.read_bytes()
+        try:
+            rules = policy_rules(pdf(document))
+        except ValueError:
+            scan(document, "Chính sách", pages)
+            rules = None
     inbox = {m["id"]: m for m in site.inbox()}
     claims = {}
     for key, order, mid in tickets(site):
@@ -79,19 +91,18 @@ def collect(site, instruction, pages):
         else:
             serial = re.search(r"\bSN\w+", mail["body"])[0]
         claims[key] = [mail, delivered, sku, serial]
-    return today, policy.exists(), require(claims)
+    return today, rules, require(claims)
 
 
 def apply(site, context, records):
     import openpyxl
     from d5_web import require
-    today, extra, claims = context
+    today, policy, claims = context
     wb = openpyxl.load_workbook("/app/files/so_bao_hanh.xlsx", data_only=True)
     months = {sku: n for sku, _, n in list(wb["ChinhSach"].values)[1:]}
     history = list(wb["LichSuSua"].values)[1:]
-    policy = records[0] if extra else {}
-    if extra:
-        require(all(type(policy[k]) is bool for k in ("reset", "merge", "exclude")))
+    if policy is None:
+        policy = policy_rules(records[0]["text"])
     report = {}
     for key, (mail, delivered, sku, serial) in claims.items():
         if isinstance(serial, int):
